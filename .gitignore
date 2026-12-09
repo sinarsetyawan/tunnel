@@ -1,7 +1,5 @@
-node_modules/
-dist/
 .DS_Store
-# hasil build helper Go (npm run build:core)
+# hasil build helper Go (core/build.sh)
 bin/
 core/tunnelku-core
 # daftar email admin: lokal, tidak ikut repo publik (contoh: config/admins.example.json)

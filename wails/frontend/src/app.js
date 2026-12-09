@@ -6,8 +6,8 @@
 
   let config = null;
   let status = null;            // status helper (dipakai cuma untuk cek helper ter-build)
-  let privStatus = null;        // izin sistem macOS sekali pasang (lib/privileged.js)
-  let account = null;           // akun & akses VPN laptop ini (lib/access.js)
+  let privStatus = null;        // izin sistem macOS sekali pasang (privileged_*.go)
+  let account = null;           // akun & akses VPN laptop ini (access.go)
 
   // ---------- util ----------
   const cleanErr = (e) => String(e && e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
@@ -85,8 +85,8 @@
     } else if (account && account.cert && account.cert.renewSoon) {
       missing.push(`akses berakhir ${account.cert.daysLeft} hari lagi, minta perpanjangan ke admin`); goto = 'account';
     }
-    if (status && !status.coreFound) missing.push('build helper: npm run build:core');
-    if (privStatus && !privStatus.ready) missing.push('pasang izin sistem macOS (sekali saja) di Pengaturan');
+    if (status && !status.coreFound) missing.push('build helper: core/build.sh lalu build ulang aplikasi');
+    if (privStatus && !privStatus.ready) missing.push(/^UAC/.test(privStatus.sudoers || '') ? 'tutup lalu buka lagi TunnelKu dan pilih Yes di dialog Windows (hak administrator)' : 'pasang izin sistem macOS (sekali saja) di Pengaturan');
     $('#setupBanner').classList.toggle('hidden', !missing.length);
     $('#setupText').textContent = missing.length ? `Langkah berikutnya: ${missing.join(', ')}.` : '';
     const gotoBtn = $('#setupBanner [data-goto]');
@@ -452,7 +452,7 @@
     setInterval(() => { if (!vpnPending) refreshVpn(); }, 3000);
   })();
 
-  // ---------- mock untuk pratinjau tanpa Electron ----------
+  // ---------- mock untuk pratinjau di browser biasa (tanpa Wails) ----------
   function createMockApi() {
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const mockPriv = (on) => ({

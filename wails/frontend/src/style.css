@@ -126,3 +126,9 @@ select.days { width: auto; padding: 8px 10px; }
 .badge.active { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
 .badge.expired, .badge.soon { background: #fff7e6; color: #7a4b00; }
 .badge.revoked { background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); }
+
+/* Teks khusus OS: kelas "win" dipasang di <html> oleh jembatan Wails di Windows. */
+.win-only { display: none; }
+.win .win-only { display: revert; }
+.win .mac-only { display: none; }
+.win .drag { display: none; }   /* Windows memakai bilah judul bawaan */
