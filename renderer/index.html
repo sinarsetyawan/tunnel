@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:" />
+  <title>TunnelKu</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="drag"></div>
+    <div class="brand">
+      <img class="logo" src="logo.png" alt="">
+      <span>TunnelKu</span>
+    </div>
+    <nav>
+      <button class="nav active" data-page="home"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Beranda</button>
+      <button class="nav" data-page="vpn"><svg viewBox="0 0 24 24"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z"/></svg>Browsing</button>
+      <button class="nav" data-page="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Pengaturan</button>
+      <button class="nav" data-page="logs"><svg viewBox="0 0 24 24"><path d="M4 5h16M4 10h16M4 15h10M4 20h7"/></svg>Log</button>
+      <button class="nav" data-page="about"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>Tentang</button>
+    </nav>
+    <div class="side-status" id="sideStatus"><span class="dot"></span><span>Terputus</span></div>
+  </aside>
+
+  <main>
+    <div class="drag top"></div>
+
+    <!-- BERANDA: status browsing lewat VPS -->
+    <section class="page active" id="page-home">
+      <div id="setupBanner" class="banner hidden">
+        <strong>Belum siap.</strong> <span id="setupText"></span>
+        <button class="link" data-goto="settings">Buka Pengaturan →</button>
+      </div>
+
+      <div class="hero">
+        <h1 id="stateTitle">Mati</h1>
+        <p id="stateSub" class="muted">Internet laptop lewat WiFi langsung.</p>
+
+        <button id="toggle" class="switch" role="switch" aria-checked="false" aria-label="Nyalakan browsing lewat VPS">
+          <span class="knob"></span>
+        </button>
+
+        <p class="modeinfo" id="modeInfo"></p>
+        <p id="errorBox" class="error hidden"></p>
+      </div>
+
+      <div class="cards two">
+        <div class="card">
+          <h3>Jalur</h3>
+          <dl id="pathInfo" class="kv"></dl>
+        </div>
+        <div class="card">
+          <h3>Kesehatan jalur</h3>
+          <dl id="healthInfo" class="kv"></dl>
+          <p class="hint" id="healthNote"></p>
+        </div>
+      </div>
+
+      <p class="hint center">Domain pengecualian diatur di <button class="link inline" data-goto="vpn">Browsing →</button></p>
+    </section>
+
+    <!-- BROWSING VPN: pengaturan (saklarnya ada di Beranda) -->
+    <section class="page" id="page-vpn">
+      <header class="page-head">
+        <div>
+          <h2>Pengaturan browsing</h2>
+          <p class="muted">Semua trafik laptop lewat VPS di atas TCP 443. Saklar nyala/mati ada di <button class="link inline" data-goto="home">Beranda</button>.</p>
+        </div>
+      </header>
+
+      <div class="card flat">
+        <h3>Cara kerja</h3>
+        <p>SSH ke VPS lewat <b>TCP 443</b> (menyamar seperti trafik HTTPS biasa) membuka SOCKS lokal. Helper <code>tunnelku-core</code> membuat interface <code>utun</code>, mengarahkan seluruh trafik laptop ke situ, lalu menyalurkan tiap koneksi lewat SOCKS tadi.</p>
+        <p>Karena ditangkap di level interface, <b>semua aplikasi ikut</b> — bukan cuma yang mengikuti pengaturan proxy sistem. Jaringan lokal (IP privat, printer, NAS) dan domain yang dikecualikan tetap lewat jalur asli.</p>
+        <p class="hint">Butuh hak admin karena mengubah default route dan DNS macOS — tapi cuma sekali, lewat <b>Pengaturan → Akses admin</b>. Setelah itu nyala/mati tidak minta password lagi. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet. QUIC/HTTP3 tidak dilewatkan — browser otomatis mundur ke TCP biasa.</p>
+      </div>
+
+      <div class="card flat">
+        <h3>Domain yang TIDAK lewat VPS</h3>
+        <p class="muted">Satu domain per baris. Subdomain ikut otomatis, jadi <code>kantor.example.co.id</code> sudah mencakup <code>ib.kantor.example.co.id</code> (boleh juga ditulis <code>*.kantor.example.co.id</code>).</p>
+        <textarea id="vpnBypassDomains" rows="5" spellcheck="false" style="width:100%;font-family:ui-monospace,monospace;font-size:13px;padding:10px;border-radius:8px;border:1px solid var(--border,#ddd)"></textarea>
+        <div class="actions">
+          <button class="btn" id="saveVpnBypass">Simpan daftar pengecualian</button>
+        </div>
+        <p class="hint">Dipakai untuk sistem internal kantor: lewat VPS biasanya justru tidak terjangkau. Namanya diterjemahkan ke alamat memakai DNS jaringan asli, lalu alamat itu dirutekan langsung lewat WiFi/Ethernet — sama seperti jaringan lokal. Perubahan baru kepakai setelah dinyalakan ulang.</p>
+      </div>
+    </section>
+
+    <!-- PENGATURAN -->
+    <section class="page" id="page-settings">
+      <header class="page-head"><div><h2>Pengaturan</h2><p class="muted">Koneksi ke VPS untuk VPN.</p></div></header>
+
+      <form id="settingsForm" class="form" autocomplete="off">
+        <fieldset>
+          <legend>VPS</legend>
+          <label>Alamat VPS (IP / domain)<input name="vps.host" placeholder="203.0.113.10 atau vpn.domainmu.com" /></label>
+          <div class="row">
+            <label>User SSH<input name="vps.sshUser" placeholder="root" /></label>
+            <label>Port SSH<input name="vps.sshPort" type="number" min="1" max="65535" /></label>
+          </div>
+          <label>SSH key<input name="vps.sshKey" placeholder="~/.ssh/id_ed25519" /></label>
+        </fieldset>
+        <div class="actions">
+          <button type="submit" class="btn">Simpan</button>
+          <button type="button" class="btn primary" id="provisionBtn">Setup VPS otomatis</button>
+        </div>
+      </form>
+
+      <div class="card flat">
+        <h3>Akses admin</h3>
+        <dl class="kv" id="privInfo"></dl>
+        <div class="actions">
+          <button class="btn ghost" id="copyPrivCmd">Salin perintah Terminal</button>
+          <button class="btn ghost hidden" id="removePriv">Copot</button>
+          <button class="btn primary" id="installPriv">Pasang (sekali saja)</button>
+        </div>
+        <p class="hint">Membuat interface <code>utun</code> dan mengubah default route macOS wajib sebagai root. Sekali dipasang, TunnelKu menyalin helper ke <code>/Library/PrivilegedHelperTools</code> (milik root) dan menambah satu aturan <code>sudo</code> khusus untuk helper itu — setelah itu nyala/mati tidak minta password lagi.</p>
+        <p class="hint">Konsekuensinya: program lain yang berjalan sebagai pengguna ini bisa menjalankan helper tersebut sebagai root tanpa password. Aturannya dibatasi ke satu berkas milik root, dan bisa dicopot kapan saja lewat tombol di atas. Kalau dialog sistem terasa menakutkan, pakai <b>Salin perintah Terminal</b> lalu tempel di Terminal.</p>
+      </div>
+
+    </section>
+
+    <!-- LOG -->
+    <section class="page" id="page-logs">
+      <header class="page-head">
+        <div><h2>Log</h2><p class="muted">Riwayat proses tunnel dan setup VPS.</p></div>
+        <button class="btn ghost" id="copyLogs">Salin log</button>
+      </header>
+      <pre id="logBox" class="log"></pre>
+    </section>
+
+    <!-- TENTANG -->
+    <section class="page" id="page-about">
+      <header class="page-head"><div><h2>Tentang TunnelKu</h2></div></header>
+      <div class="card flat about">
+        <p>TunnelKu menjadikan VPS milikmu sendiri sebagai pintu keluar internet laptop. Semua trafik lewat <b>TCP 443</b>, jadi tetap jalan di jaringan yang memblokir UDP — WireGuard sengaja tidak dipakai.</p>
+        <p class="muted">Jalurnya ditangani helper <code>tunnelku-core</code> (Go): interface <code>utun</code> + TCP/IP stack userspace, tiap koneksi disalurkan lewat SOCKS di VPS yang dibuka SSH di port 443. Karena mengubah default route dan DNS macOS, nyala/mati meminta password admin lewat dialog sistem.</p>
+        <pre class="diagram">Laptop ──utun──▶ tunnelku-core ──SOCKS──▶ ssh :443 ──▶ VPS ──▶ Internet
+                     │
+                     └── jaringan lokal & domain pengecualian tetap lewat WiFi</pre>
+        <p class="muted" id="confPath"></p>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

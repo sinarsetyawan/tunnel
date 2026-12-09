@@ -1,0 +1,792 @@
+package main
+
+// Mode "tunsocks": full-tunnel di atas TCP.
+//
+// Kenapa ada mode ini padahal sudah ada RunFullTunnel (WireGuard)? Karena sebagian
+// jaringan (mis. kantor) memblokir SELURUH UDP keluar, sehingga WireGuard tidak
+// mungkin jalan di sana. Mode ini memakai jalur yang sama dengan Browsing VPN biasa
+// - SSH ke VPS lewat TCP 443 - tetapi menangkap SELURUH trafik laptop lewat
+// interface utun asli, jadi semua aplikasi ikut (bukan cuma yang sadar proxy).
+//
+// Alurnya: utun menerima paket IP mentah -> diumpankan ke TCP/IP stack userspace
+// (gvisor netstack) -> tiap koneksi TCP yang muncul disambungkan ke tujuan lewat
+// SOCKS5 di VPS. Kueri DNS (UDP 53) diterjemahkan jadi DNS-over-TCP supaya tetap
+// jalan walau UDP diblokir.
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"golang.zx2c4.com/wireguard/tun"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
+)
+
+const (
+	nicID      = 1
+	dnsPort    = 53
+	dnsTimeout = 8 * time.Second
+	// Batas menyambung + negosiasi SOCKS. Dibuat pendek: tiap percobaan yang macet
+	// menyandera satu kanal SSH selama itu, dan saat jalur bermasalah percobaan
+	// menumpuk sampai mencekik satu-satunya koneksi TCP ke VPS.
+	socksDialTimeout = 8 * time.Second
+	maxDNSResponse   = 64 * 1024
+	// Uji kesehatan jalur SOCKS. Sengaja LEBIH longgar daripada socksDialTimeout:
+	// uji yang lebih galak daripada trafik sungguhan akan memvonis jalur mati
+	// padahal koneksi biasa masih berhasil. Di jalur TCP-di-dalam-TCP seperti ini
+	// membuka kanal SSH baru memang bisa tertahan beberapa detik saat jalur sibuk.
+	socksProbeTimeout = 12 * time.Second
+	// Jarak minimal antar uji kesehatan. Tiap uji membuka kanal SSH baru di koneksi
+	// TCP yang sama dengan trafik pengguna, jadi menguji tiap 3 detik justru
+	// menambah beban di tempat yang sedang diukur.
+	socksProbeEvery = 10 * time.Second
+	// Selama masih ada koneksi sungguhan yang berhasil tersambung lewat VPS dalam
+	// kurun ini, jalur jelas hidup dan tidak perlu diuji sama sekali.
+	socksGoodFor = 25 * time.Second
+)
+
+// Jaringan lokal/privat yang secara bawaan TIDAK dilewatkan tunnel: printer, NAS,
+// server kantor, dan sejenisnya harus tetap dijangkau lewat jalur asli, karena VPS
+// di internet jelas tidak bisa menjangkau alamat privat di jaringan pengguna.
+var defaultBypassCIDRs = []string{
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"169.254.0.0/16", // link-local
+	"100.64.0.0/10",  // CGNAT operator
+}
+
+// isLocalDest menandai tujuan yang harus ditangani langsung, bukan lewat VPS.
+func isLocalDest(a netip.Addr) bool {
+	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() ||
+		a.IsLinkLocalMulticast() || a.IsMulticast() ||
+		// 100.64.0.0/10 (CGNAT) tidak termasuk IsPrivate(), tapi tetap bukan
+		// alamat yang bisa dijangkau dari VPS.
+		(a.Is4() && a.As4()[0] == 100 && a.As4()[1] >= 64 && a.As4()[1] <= 127)
+}
+
+// tunSocksStack membungkus netstack beserta penyalur SOCKS-nya. Dipisah dari urusan
+// TUN/route supaya bisa diuji tanpa hak admin (lihat tun2socks_test.go).
+type tunSocksStack struct {
+	stack  *stack.Stack
+	ep     *channel.Endpoint
+	dialer *socksDialer
+	emit   Emitter
+
+	// Pengecualian berbasis domain (lihat splittunnel.go). Boleh nol semua:
+	// artinya tidak ada domain yang dikecualikan dan semuanya lewat VPS.
+	bypassDomains  []string
+	split          *splitRoutes
+	directResolver netip.AddrPort
+	active         atomic.Int64
+	opened         atomic.Int64
+	failed         atomic.Int64
+	// Kapan terakhir kali sebuah koneksi sungguhan berhasil tersambung lewat VPS
+	// (unix nano). Dipakai uji kesehatan di loop status: jalur yang jelas-jelas
+	// sedang dipakai tidak perlu diuji ulang.
+	lastGood atomic.Int64
+}
+
+func (t *tunSocksStack) markGood() { t.lastGood.Store(time.Now().UnixNano()) }
+
+func (t *tunSocksStack) goodWithin(d time.Duration) bool {
+	ns := t.lastGood.Load()
+	return ns != 0 && time.Since(time.Unix(0, ns)) < d
+}
+
+func newTunSocksStack(mtu uint32, dialer *socksDialer, emit Emitter) (*tunSocksStack, error) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
+	})
+	ep := channel.New(1024, mtu, "")
+	if err := s.CreateNIC(nicID, ep); err != nil {
+		return nil, fmt.Errorf("gagal membuat NIC: %v", err)
+	}
+	// Laptop mengirim paket ke alamat tujuan mana pun di internet; stack harus mau
+	// menerima paket yang bukan untuk alamatnya sendiri (promiscuous) dan menjawab
+	// atas nama alamat tujuan itu (spoofing).
+	if err := s.SetPromiscuousMode(nicID, true); err != nil {
+		return nil, fmt.Errorf("gagal menyalakan promiscuous mode: %v", err)
+	}
+	if err := s.SetSpoofing(nicID, true); err != nil {
+		return nil, fmt.Errorf("gagal menyalakan spoofing: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: nicID},
+		{Destination: header.IPv6EmptySubnet, NIC: nicID},
+	})
+
+	t := &tunSocksStack{stack: s, ep: ep, dialer: dialer, emit: emit}
+
+	tcpFwd := tcp.NewForwarder(s, 0, 2048, t.handleTCP)
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
+	udpFwd := udp.NewForwarder(s, t.handleUDP)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+	return t, nil
+}
+
+func (t *tunSocksStack) log(format string, a ...any) {
+	if t.emit != nil {
+		t.emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf(format, a...)})
+	}
+}
+
+func (t *tunSocksStack) warn(format string, a ...any) {
+	if t.emit != nil {
+		t.emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf(format, a...)})
+	}
+}
+
+// dst mengubah alamat tujuan hasil netstack jadi netip.AddrPort.
+func dstAddrPort(id stack.TransportEndpointID) (netip.AddrPort, bool) {
+	addr, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(addr.Unmap(), id.LocalPort), true
+}
+
+func (t *tunSocksStack) handleTCP(r *tcp.ForwarderRequest) {
+	id := r.ID()
+	dst, ok := dstAddrPort(id)
+	if !ok {
+		r.Complete(true)
+		return
+	}
+
+	// Sambung ke tujuan DULU: kalau gagal, kirim RST supaya aplikasi langsung tahu,
+	// bukan menggantung menunggu koneksi yang tidak akan terjadi.
+	//
+	// Tujuan di jaringan lokal disambungkan langsung dari host, tidak lewat VPS -
+	// VPS di internet tidak mungkin menjangkau alamat privat milik pengguna.
+	// Normalnya paket seperti ini sudah dicegat rute bypass sebelum masuk tunnel;
+	// cabang ini jaring pengamannya kalau rute itu gagal dipasang.
+	//
+	// Alamat milik domain yang dikecualikan pengguna ikut jalur yang sama: rutenya
+	// sudah dipasang lewat gateway asli saat namanya diresolusi (lihat dnsBypass).
+	var remote net.Conn
+	var err error
+	if isLocalDest(dst.Addr()) || t.split.has(dst.Addr()) {
+		remote, err = net.DialTimeout("tcp", dst.String(), 5*time.Second)
+		if err != nil {
+			t.failed.Add(1)
+			t.warn("tunsocks: gagal menyambung ke jaringan lokal %s: %v", dst, err)
+			r.Complete(true)
+			return
+		}
+	} else if remote, err = t.dialer.DialAddrPort(dst); err != nil {
+		t.failed.Add(1)
+		t.warn("tunsocks: gagal menyambung ke %s lewat VPS: %v", dst, err)
+		r.Complete(true) // true = kirim RST
+		return
+	} else {
+		// CONNECT yang berhasil = bukti jalur ke VPS hidup, lebih kuat daripada uji
+		// buatan di loop status (lihat socksGoodFor).
+		t.markGood()
+	}
+
+	var wq waiter.Queue
+	ep, tcpErr := r.CreateEndpoint(&wq)
+	if tcpErr != nil {
+		remote.Close()
+		t.failed.Add(1)
+		r.Complete(true)
+		return
+	}
+	r.Complete(false)
+
+	local := gonet.NewTCPConn(&wq, ep)
+	t.opened.Add(1)
+	t.active.Add(1)
+	go func() {
+		defer t.active.Add(-1)
+		pipe(local, remote)
+	}()
+}
+
+// handleUDP: UDP tidak bisa disalurkan lewat SOCKS CONNECT (dan microsocks di VPS
+// tidak mendukung UDP ASSOCIATE). Yang benar-benar wajib jalan adalah DNS, jadi
+// kueri DNS diubah jadi DNS-over-TCP lewat VPS. UDP lain dibiarkan jatuh - aplikasi
+// seperti browser otomatis mundur ke TCP kalau QUIC tidak jalan.
+func (t *tunSocksStack) handleUDP(r *udp.ForwarderRequest) {
+	id := r.ID()
+	dst, ok := dstAddrPort(id)
+	if !ok {
+		return
+	}
+	if dst.Port() != dnsPort {
+		return // dijatuhkan diam-diam
+	}
+
+	var wq waiter.Queue
+	ep, tcpErr := r.CreateEndpoint(&wq)
+	if tcpErr != nil {
+		return
+	}
+	conn := gonet.NewUDPConn(&wq, ep)
+	go t.serveDNS(conn, dst)
+}
+
+func (t *tunSocksStack) serveDNS(conn *gonet.UDPConn, resolver netip.AddrPort) {
+	defer conn.Close()
+	buf := make([]byte, 1500)
+	for {
+		if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			return
+		}
+		n, addr, err := conn.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		resp, err := t.dnsQuery(buf[:n], resolver)
+		if err != nil {
+			t.warn("tunsocks: kueri DNS gagal: %v", err)
+			continue
+		}
+		if _, err := conn.WriteTo(resp, addr); err != nil {
+			return
+		}
+	}
+}
+
+// dnsQuery memilih jalur yang tepat: resolver di jaringan lokal (mis. DNS kantor)
+// ditanya langsung lewat UDP seperti biasa - yang diblokir hanya UDP ke internet,
+// bukan UDP di dalam LAN. Resolver publik ditanya lewat VPS memakai DNS-over-TCP.
+func (t *tunSocksStack) dnsQuery(query []byte, resolver netip.AddrPort) ([]byte, error) {
+	if len(t.bypassDomains) > 0 {
+		if name := dnsQuestionName(query); name != "" && matchesDomain(name, t.bypassDomains) {
+			return t.dnsBypass(query, resolver)
+		}
+	}
+	if isLocalDest(resolver.Addr()) {
+		return dnsOverUDPDirect(query, resolver)
+	}
+	return t.dnsOverTCP(query, resolver)
+}
+
+// dnsBypass menangani nama yang dikecualikan pengguna: jawabannya diambil lewat
+// jalur asli kalau ada resolver yang bisa dihubungi langsung, lalu tiap alamat di
+// jawaban itu dipasangi rute host supaya koneksi ke sana tidak lewat VPS.
+//
+// Kalau tidak ada resolver langsung yang bisa dipakai, namanya tetap diresolusi
+// lewat VPS - hasilnya mungkin alamat versi publik, tapi koneksinya tetap keluar
+// lewat jalur asli. Sengaja TIDAK jatuh ke dnsOverUDPDirect dengan resolver tunnel:
+// paketnya akan masuk kembali ke tunnel ini dan berputar tanpa henti.
+func (t *tunSocksStack) dnsBypass(query []byte, resolver netip.AddrPort) ([]byte, error) {
+	var resp []byte
+	var err error
+	if t.directResolver.IsValid() {
+		resp, err = dnsOverUDPDirect(query, t.directResolver)
+	} else {
+		resp, err = t.dnsOverTCP(query, resolver)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, ip := range dnsAnswerIPs(resp) {
+		t.split.add(ip)
+	}
+	return resp, nil
+}
+
+// dnsOverUDPDirect menanyakan resolver lokal langsung dari host, tanpa tunnel.
+func dnsOverUDPDirect(query []byte, resolver netip.AddrPort) ([]byte, error) {
+	c, err := net.DialTimeout("udp", resolver.String(), 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(dnsTimeout)); err != nil {
+		return nil, err
+	}
+	if _, err := c.Write(query); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 4096)
+	n, err := c.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// dnsOverTCP mengirim satu kueri DNS ke resolver lewat SOCKS memakai TCP (RFC 7766:
+// panjang 2 byte di depan pesan), lalu mengembalikan jawabannya tanpa prefix panjang.
+func (t *tunSocksStack) dnsOverTCP(query []byte, resolver netip.AddrPort) ([]byte, error) {
+	c, err := t.dialer.DialAddrPort(resolver)
+	if err != nil {
+		return nil, err
+	}
+	t.markGood()
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(dnsTimeout)); err != nil {
+		return nil, err
+	}
+
+	msg := make([]byte, 2+len(query))
+	binary.BigEndian.PutUint16(msg, uint16(len(query)))
+	copy(msg[2:], query)
+	if _, err := c.Write(msg); err != nil {
+		return nil, err
+	}
+
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if n == 0 || n > maxDNSResponse {
+		return nil, fmt.Errorf("panjang jawaban DNS tidak masuk akal: %d", n)
+	}
+	resp := make([]byte, n)
+	if _, err := io.ReadFull(c, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// pumpTUN menyalin paket dua arah antara interface utun dan netstack.
+func (t *tunSocksStack) pumpTUN(ctx context.Context, dev tunDevice, mtu int) {
+	const offset = 4 // utun macOS menyisakan 4 byte di depan untuk address family
+
+	// utun -> netstack
+	go func() {
+		bufs := [][]byte{make([]byte, offset+mtu+4)}
+		sizes := make([]int, 1)
+		for ctx.Err() == nil {
+			n, err := dev.Read(bufs, sizes, offset)
+			if err != nil {
+				if ctx.Err() == nil {
+					t.warn("tunsocks: berhenti membaca dari utun: %v", err)
+				}
+				return
+			}
+			for i := 0; i < n; i++ {
+				pkt := bufs[i][offset : offset+sizes[i]]
+				if len(pkt) < 1 {
+					continue
+				}
+				var proto tcpip.NetworkProtocolNumber
+				switch pkt[0] >> 4 {
+				case 4:
+					proto = header.IPv4ProtocolNumber
+				case 6:
+					proto = header.IPv6ProtocolNumber
+				default:
+					continue
+				}
+				// Paket disalin karena buffer dipakai ulang di iterasi berikutnya
+				pb := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					Payload: buffer.MakeWithData(pkt),
+				})
+				t.ep.InjectInbound(proto, pb)
+				pb.DecRef()
+			}
+		}
+	}()
+
+	// netstack -> utun
+	go func() {
+		out := make([]byte, offset+mtu+4)
+		for ctx.Err() == nil {
+			pb := t.ep.ReadContext(ctx)
+			if pb == nil {
+				return
+			}
+			view := pb.ToView()
+			size := view.Size()
+			if size <= mtu+4 {
+				copy(out[offset:], view.AsSlice())
+				if _, err := dev.Write([][]byte{out[:offset+size]}, offset); err != nil && ctx.Err() == nil {
+					t.warn("tunsocks: gagal menulis ke utun: %v", err)
+				}
+			}
+			view.Release()
+			pb.DecRef()
+		}
+	}()
+}
+
+// tunDevice adalah bagian dari wireguard/tun.Device yang dipakai di sini; dibuat
+// sebagai antarmuka supaya bisa diganti perangkat tiruan saat pengujian.
+type tunDevice interface {
+	Read(bufs [][]byte, sizes []int, offset int) (int, error)
+	Write(bufs [][]byte, offset int) (int, error)
+}
+
+// RunTunSocks menjalankan full-tunnel di atas TCP sampai ctx dibatalkan.
+//
+// Berbeda dari RunFullTunnel yang memakai WireGuard (UDP), mode ini hanya butuh
+// satu koneksi TCP ke VPS (SOCKS yang sudah dibuka SSH di port 443), sehingga
+// tetap jalan di jaringan yang memblokir UDP. Butuh hak admin: membuat utun,
+// mengubah default route, dan mengatur DNS.
+func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
+	if runtime.GOOS != "darwin" {
+		return fmt.Errorf("mode tunsocks cuma didukung di macOS")
+	}
+	if cfg.SocksProxy == "" {
+		return fmt.Errorf("alamat proxy SOCKS belum diisi")
+	}
+	if cfg.MTU == 0 {
+		cfg.MTU = 1500
+	}
+	tunIP := cfg.TunIP
+	if tunIP == "" {
+		tunIP = "10.9.0.2"
+	}
+	if _, err := netip.ParseAddr(tunIP); err != nil {
+		return fmt.Errorf("tunIp tidak valid: %q", tunIP)
+	}
+
+	// Proxy harus sudah hidup sebelum routing diubah: kalau tidak, begitu default
+	// route pindah ke tunnel, laptop kehilangan internet tanpa jalan keluar.
+	probe, err := net.DialTimeout("tcp", cfg.SocksProxy, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("proxy SOCKS %s belum siap: %w", cfg.SocksProxy, err)
+	}
+	probe.Close()
+
+	origGw, origIface, err := defaultRoute()
+	if err != nil {
+		return fmt.Errorf("gagal membaca default route: %w", err)
+	}
+	emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf("Default route sekarang: %s lewat %s", origGw, origIface)})
+
+	// Harus dibaca sekarang, selagi pengaturan DNS macOS masih milik jaringan asli.
+	bypassDomains := normalizeBypassDomains(cfg.BypassDomains)
+	origResolvers := systemResolvers()
+	split := newSplitRoutes(origGw, emit)
+
+	tunDev, err := tun.CreateTUN("utun", cfg.MTU)
+	if err != nil {
+		return fmt.Errorf("gagal membuat TUN device (butuh hak admin): %w", err)
+	}
+	name, err := tunDev.Name()
+	if err != nil || name == "" {
+		tunDev.Close()
+		return fmt.Errorf("gagal membaca nama interface TUN: %w", err)
+	}
+
+	bypass := cfg.BypassCIDRs
+	if len(bypass) == 0 {
+		bypass = defaultBypassCIDRs
+	}
+
+	teardown := func() {
+		runQuiet("route", "delete", "-net", "0.0.0.0/1", "-interface", name)
+		runQuiet("route", "delete", "-net", "128.0.0.0/1", "-interface", name)
+		for _, cidr := range bypass {
+			runQuiet("route", "delete", "-net", cidr)
+		}
+		for _, ip := range cfg.ExcludeIPs {
+			runQuiet("route", "delete", "-host", ip)
+		}
+		split.teardown()
+		if cfg.NetworkService != "" {
+			runQuiet("networksetup", "-setdnsservers", cfg.NetworkService, "Empty")
+		}
+	}
+	fail := func(format string, a ...any) error {
+		teardown()
+		tunDev.Close()
+		return fmt.Errorf(format, a...)
+	}
+
+	// pinRoutes memasang rute yang WAJIB lewat jalur asli, bukan tunnel:
+	//   - IP VPS, kalau tidak koneksi SSH yang menjadi dasar tunnel ini ikut masuk
+	//     ke tunnel sendiri dan terjadi lingkaran;
+	//   - jaringan lokal (printer, NAS, server kantor), karena VPS di internet
+	//     jelas tidak bisa menjangkau alamat privat milik pengguna.
+	//
+	// Dibuat sebagai fungsi, bukan sekali jalan, karena jaringan bisa berpindah saat
+	// tunnel menyala (ganti WiFi, pindah ke hotspot, DHCP mengganti gateway). Rute
+	// lama lalu menunjuk gateway yang sudah tidak ada: paket ke VPS masuk lubang
+	// hitam sementara default route masih mengarah ke tunnel, dan seluruh koneksi
+	// mati tanpa ada yang menyadarinya. Lihat pemantau di loop status di bawah.
+	//
+	// Rute dihapus dulu sebelum dipasang: route(8) menolak menimpa rute yang sudah
+	// ada, jadi tanpa ini pemasangan ulang ke gateway baru tidak pernah berhasil.
+	pinRoutes := func(gw string, verbose bool) {
+		for _, ip := range cfg.ExcludeIPs {
+			runQuiet("route", "delete", "-host", ip)
+			if err := run("route", "add", "-host", ip, gw); err != nil {
+				emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Gagal menambah rute pengecualian %s: %v", ip, err)})
+			} else if verbose {
+				emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf("Rute pengecualian: %s lewat %s", ip, gw)})
+			}
+		}
+		// Jaringan lokal lebih spesifik daripada 0.0.0.0/1 dan 128.0.0.0/1, jadi
+		// menang di tabel rute. Subnet yang terhubung langsung sudah punya rute
+		// sendiri yang lebih spesifik lagi, jadi tidak terganggu.
+		for _, cidr := range bypass {
+			runQuiet("route", "delete", "-net", cidr)
+			if err := run("route", "add", "-net", cidr, gw); err != nil {
+				emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Gagal mengecualikan jaringan lokal %s: %v", cidr, err)})
+			}
+		}
+	}
+	pinRoutes(origGw, true)
+
+	if err := run("ifconfig", name, "inet", tunIP, tunIP, "netmask", "255.255.255.255", "up"); err != nil {
+		return fail("gagal mengatur IP interface %s: %v", name, err)
+	}
+	if err := run("route", "add", "-net", "0.0.0.0/1", "-interface", name); err != nil {
+		return fail("gagal menambah rute 0.0.0.0/1: %v", err)
+	}
+	if err := run("route", "add", "-net", "128.0.0.0/1", "-interface", name); err != nil {
+		return fail("gagal menambah rute 128.0.0.0/1: %v", err)
+	}
+	emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf(
+		"Jaringan lokal tetap lewat jalur asli (%s): %s", origIface, strings.Join(bypass, ", "))})
+	dns := cfg.DNSServers
+	if len(dns) == 0 {
+		dns = []string{"1.1.1.1", "1.0.0.1"}
+	}
+	if cfg.NetworkService != "" {
+		if err := run("networksetup", append([]string{"-setdnsservers", cfg.NetworkService}, dns...)...); err != nil {
+			emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Gagal mengatur DNS: %v", err)})
+		}
+	}
+
+	ts, err := newTunSocksStack(uint32(cfg.MTU), &socksDialer{proxy: cfg.SocksProxy, timeout: socksDialTimeout}, emit)
+	if err != nil {
+		return fail("gagal menyiapkan TCP/IP stack: %v", err)
+	}
+	if len(bypassDomains) > 0 {
+		ts.bypassDomains = bypassDomains
+		ts.split = split
+		ts.directResolver = pickDirectResolver(origResolvers, split)
+		via := "lewat VPS (tidak ada resolver jaringan asli yang bisa dipakai)"
+		if ts.directResolver.IsValid() {
+			via = "lewat resolver jaringan asli " + ts.directResolver.Addr().String()
+		}
+		emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf(
+			"Domain yang tetap lewat jalur asli: %s. Namanya diresolusi %s.",
+			strings.Join(bypassDomains, ", "), via)})
+	}
+	ts.pumpTUN(ctx, tunDev, cfg.MTU)
+
+	defer func() {
+		teardown()
+		tunDev.Close()
+	}()
+
+	emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf(
+		"Full-tunnel (TCP) aktif di %s lewat SOCKS %s - semua trafik internet lewat VPS, UDP selain DNS tidak dilewatkan.",
+		name, cfg.SocksProxy)})
+	emit(Event{Type: "ready", Iface: name, Pid: os.Getpid()})
+
+	interval := time.Duration(cfg.StatusInterval * float64(time.Second))
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+
+	// Sasaran uji kesehatan: resolver DNS yang dipasang ke macOS. Alamatnya IP
+	// mentah, jadi tidak bergantung pada DNS di VPS, dan kalau tujuan ini pun tidak
+	// terjangkau lewat tunnel, tunnel memang sudah tidak berguna.
+	probeTarget := netip.MustParseAddrPort("1.1.1.1:53")
+	if ap, err := netip.ParseAddrPort(net.JoinHostPort(dns[0], "53")); err == nil {
+		probeTarget = ap
+	}
+
+	// Pengaman: proses ini (root) yang memasang routing, jadi dia juga yang harus
+	// memulihkannya kalau SOCKS hilang - misalnya SSH mati atau aplikasi Electron
+	// ikut crash sehingga tidak ada yang membongkar tunnel. Tanpa ini, default
+	// route tetap mengarah ke tunnel yang sudah mati dan laptop kehilangan internet.
+	// Keluar dari fungsi ini otomatis menjalankan teardown (lihat defer di atas).
+	//
+	// Batasnya dibuat cukup panjang (maxSocksDown x socksProbeEvery, sekitar satu
+	// menit) supaya aplikasi sempat menyambung ulang SSH setelah jaringan berpindah,
+	// tanpa tunnel terlanjur dibongkar. Selama jeda itu laptop memang tidak punya
+	// internet - itu disengaja: lebih baik menunggu daripada diam-diam bocor ke
+	// jalur langsung.
+	const maxSocksDown = 4
+	socksDown := 0
+	var lastProbe time.Time
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+			// Jaringan bisa berpindah saat tunnel menyala. Rute pengecualian yang
+			// dipasang saat start menunjuk gateway lama; kalau tidak diperbarui,
+			// paket ke VPS tidak punya jalan keluar dan tunnel mati tanpa pulih.
+			if gw, iface, ok := movedAwayFrom(origGw, name); ok {
+				emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf(
+					"Jaringan berpindah (gateway %s lewat %s -> %s lewat %s). Memasang ulang rute pengecualian.",
+					origGw, origIface, gw, iface)})
+				origGw, origIface = gw, iface
+				pinRoutes(gw, false)
+				split.setGateway(gw)
+			}
+
+			// Jalur yang sedang dipakai tidak perlu diuji sama sekali: koneksi
+			// sungguhan yang baru saja berhasil tersambung lewat VPS sudah jadi
+			// bukti, dan uji buatan cuma menambah beban di jalur yang sibuk.
+			if ts.goodWithin(socksGoodFor) {
+				if socksDown > 0 {
+					emit(Event{Type: "log", Level: "info", Msg: "Jalur SOCKS ke VPS pulih."})
+					socksDown = 0
+				}
+			} else if now := time.Now(); now.Sub(lastProbe) >= socksProbeEvery {
+				lastProbe = now
+				// Harus salam SOCKS sungguhan, bukan sekadar TCP connect ke port proxy:
+				// listener milik `ssh -L` tetap menerima koneksi walau jalur ke VPS sudah
+				// mati, sehingga tunnel yang mampet total terbaca sehat.
+				if err := ts.dialer.Probe(probeTarget, socksProbeTimeout); err == nil {
+					ts.markGood()
+					if socksDown > 0 {
+						emit(Event{Type: "log", Level: "info", Msg: "Jalur SOCKS ke VPS pulih."})
+					}
+					socksDown = 0
+				} else {
+					socksDown++
+					emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf(
+						"Jalur SOCKS ke VPS tidak merespons (%d/%d): %v", socksDown, maxSocksDown, err)})
+					if socksDown >= maxSocksDown {
+						return fmt.Errorf("jalur SOCKS ke VPS mati terus-menerus; routing dikembalikan ke normal supaya internet tidak macet")
+					}
+				}
+			}
+			emit(Event{
+				Type:        "status",
+				Online:      socksDown == 0,
+				SocksDown:   int64(socksDown),
+				ActiveConns: ts.active.Load(),
+				Rx:          ts.opened.Load(),
+				Tx:          ts.failed.Load(),
+			})
+		}
+	}
+}
+
+// pickDirectResolver memilih resolver yang benar-benar bisa dihubungi lewat jalur
+// asli, untuk menjawab domain yang dikecualikan.
+//
+// Resolver di LAN sudah dijamin lewat jalur asli oleh rute bypass. Resolver publik
+// perlu rute host sendiri - kalau pemasangannya gagal, resolver itu dilewati:
+// menanyainya lewat tunnel akan membuat paketnya masuk kembali ke tunnel ini.
+func pickDirectResolver(resolvers []netip.Addr, split *splitRoutes) netip.AddrPort {
+	for _, r := range resolvers {
+		if isLocalDest(r) {
+			return netip.AddrPortFrom(r, dnsPort)
+		}
+		if split.add(r); split.has(r) {
+			return netip.AddrPortFrom(r, dnsPort)
+		}
+	}
+	return netip.AddrPort{}
+}
+
+// physicalDefaultRoutes membaca semua default route milik interface fisik,
+// mengabaikan interface tunnel kita sendiri. Hasilnya berurutan sesuai tabel rute,
+// jadi yang pertama adalah jalur yang dipakai kernel.
+//
+// Sengaja tidak memakai defaultRoute() yang menjalankan "route -n get default":
+// saat tunnel aktif, rute 0.0.0.0/1 lebih spesifik daripada 0.0.0.0/0 sehingga
+// route(8) menjawab dengan utun milik kita, bukan jalur asli yang mau diperiksa.
+func physicalDefaultRoutes(excludeIface string) [][2]string {
+	out, err := exec.Command("netstat", "-rnf", "inet").CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	return parseDefaultRoutes(string(out), excludeIface)
+}
+
+// parseDefaultRoutes dipisah dari pemanggilan netstat supaya bisa diuji tanpa
+// bergantung pada kondisi jaringan mesin yang menjalankan tes.
+func parseDefaultRoutes(out, excludeIface string) [][2]string {
+	var routes [][2]string
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		// Kolom: Destination Gateway Flags Netif [Expire]
+		if len(f) < 4 || f[0] != "default" || f[3] == excludeIface {
+			continue
+		}
+		// Gateway harus alamat IP; "link#11" berarti rute terhubung langsung dan
+		// tidak bisa dipakai sebagai tujuan "route add ... <gateway>".
+		if _, perr := netip.ParseAddr(f[1]); perr != nil {
+			continue
+		}
+		routes = append(routes, [2]string{f[1], f[3]})
+	}
+	return routes
+}
+
+// movedAwayFrom menjawab apakah laptop benar-benar berpindah dari gateway yang
+// dipakai tunnel, lalu memberi penggantinya.
+//
+// Syaratnya gateway lama HILANG dari tabel rute, bukan sekadar ada gateway lain
+// yang lebih diutamakan. Laptop dengan WiFi dan Ethernet menyala bersamaan punya
+// lebih dari satu default route, dan urutannya bisa bertukar sendiri; tanpa syarat
+// ini rute pengecualian akan dipasang ulang bolak-balik tanpa alasan.
+func movedAwayFrom(curGw, excludeIface string) (gateway, iface string, moved bool) {
+	return pickReplacementGateway(physicalDefaultRoutes(excludeIface), curGw)
+}
+
+// pickReplacementGateway dipisah supaya keputusannya bisa diuji langsung.
+func pickReplacementGateway(routes [][2]string, curGw string) (gateway, iface string, moved bool) {
+	if len(routes) == 0 {
+		return "", "", false // jaringan sedang mati total; tidak ada yang bisa dipasang
+	}
+	for _, r := range routes {
+		if r[0] == curGw {
+			return "", "", false
+		}
+	}
+	return routes[0][0], routes[0][1], true
+}
+
+// CleanupState adalah sisa jejak satu sesi tunsocks yang perlu dibongkar.
+type CleanupState struct {
+	Iface          string `json:"iface"`
+	NetworkService string `json:"networkService"`
+	Pid            int    `json:"pid"`
+}
+
+// CleanupTunSocks membongkar pengaturan jaringan yang tertinggal dari sesi yang
+// tidak berhenti dengan rapi (aplikasi di-force quit, listrik mati, dll).
+//
+// Normalnya tidak pernah terpakai: helper membongkar sendiri lewat defer begitu
+// stdin ditutup atau menerima SIGTERM. Ini jaring pengaman supaya laptop tidak
+// ditinggal dengan default route menunjuk interface yang sudah tidak ada.
+func CleanupTunSocks(st CleanupState, emit Emitter) {
+	if st.Pid > 0 {
+		// Beri kesempatan prosesnya membongkar sendiri dulu - itu lebih lengkap
+		// daripada yang bisa kita tebak dari luar (rute pengecualian, split route).
+		runQuiet("kill", "-TERM", strconv.Itoa(st.Pid))
+		time.Sleep(1500 * time.Millisecond)
+	}
+	if st.Iface != "" {
+		runQuiet("route", "delete", "-net", "0.0.0.0/1", "-interface", st.Iface)
+		runQuiet("route", "delete", "-net", "128.0.0.0/1", "-interface", st.Iface)
+	}
+	if st.NetworkService != "" {
+		runQuiet("networksetup", "-setdnsservers", st.NetworkService, "Empty")
+	}
+	emit(Event{Type: "log", Level: "info", Msg: "Sisa pengaturan jaringan dari sesi sebelumnya sudah dibersihkan."})
+}

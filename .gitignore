@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.DS_Store
+# hasil build lokal helper (yang dipakai aplikasi ada di bin/)
+core/tunnelku-core
