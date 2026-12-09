@@ -1,0 +1,5 @@
+{
+  "admins": [
+    { "email": "admin@kantor.example.co.id", "passwordHash": "isi dengan: npm run admin:password -- admin@kantor.example.co.id" }
+  ]
+}

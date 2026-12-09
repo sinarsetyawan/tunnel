@@ -8,7 +8,8 @@
     "start": "electron .",
     "test": "node test/selftest.js",
     "dist": "electron-builder --mac dmg",
-    "build:core": "cd core && ./build.sh"
+    "build:core": "cd core && ./build.sh",
+    "admin:password": "node scripts/admin-password.js"
   },
   "devDependencies": {
     "electron": "^45.6.1",
@@ -21,7 +22,8 @@
       "main.js",
       "preload.js",
       "lib/**",
-      "renderer/**"
+      "renderer/**",
+      "config/admins.json"
     ],
     "mac": {
       "category": "public.app-category.utilities",
