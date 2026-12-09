@@ -64,6 +64,27 @@ Setup otomatis aman dijalankan berulang kali. Yang diubah di VPS:
 - `/etc/default/sslh`
 - aturan ufw `443/tcp` (kalau ufw aktif)
 
+### Akses per pengguna (sertifikat SSH)
+
+Kalau Setup VPS dijalankan dari laptop admin, VPS juga disiapkan untuk akses per email:
+
+- User Linux `tunnelku`: tanpa password dan tanpa shell. Semua pengguna VPN login sebagai user ini.
+- `/etc/tunnelku/ca.pub`: public key CA admin. Kunci privatnya hanya ada di laptop admin (`~/.tunnelku/ca/`).
+- `/etc/tunnelku/users.json`: daftar email, status, dan masa berlaku. Ditulis oleh aplikasi admin lewat SSH.
+- `/etc/tunnelku/revoked.krl`: daftar sertifikat yang dicabut.
+- Blok `Match User tunnelku` di **akhir** `/etc/ssh/sshd_config`, diapit `# BEGIN tunnelku` dan `# END tunnelku`. Blok ini membuat user `tunnelku` hanya bisa login dengan sertifikat dari CA admin dan hanya boleh membuka jalur ke `127.0.0.1:1080`. Login root dan user lain tidak berubah.
+
+Sebelum diubah, `sshd_config` disalin ke `sshd_config.tunnelku-backup`. Kalau `sshd -t` menolak konfigurasi baru, berkas lama dikembalikan dan setup berhenti. sshd di-*reload* (bukan restart), jadi sesi SSH yang sedang berjalan tidak terputus.
+
+Cek dari VPS:
+
+```bash
+sshd -T -C user=tunnelku,host=x,addr=127.0.0.1 | grep -iE "trustedusercakeys|permitopen|authorizedkeysfile"
+journalctl -t sshd -t sshd-session --since today | grep "for tunnelku"   # login per email: "ID <email> (serial N)"
+```
+
+**Cadangkan `~/.tunnelku/ca/` di laptop admin.** Kalau kunci CA hilang, admin bisa membuat CA baru dengan menjalankan Setup VPS lagi, tapi semua pengguna perlu kode akses baru.
+
 ### Membersihkan sisa versi lama
 
 TunnelKu versi lama juga memasang WireGuard, Nginx, certbot, dan NAT. Setup VPS otomatis membersihkan semuanya:

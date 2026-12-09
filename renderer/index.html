@@ -16,6 +16,8 @@
     <nav>
       <button class="nav active" data-page="home"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Beranda</button>
       <button class="nav" data-page="vpn"><svg viewBox="0 0 24 24"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z"/></svg>Browsing</button>
+      <button class="nav" data-page="account"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>Akun</button>
+      <button class="nav hidden" data-page="users" id="navUsers"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6.5 6.5 0 0 1 3.5 6"/></svg>Pengguna</button>
       <button class="nav" data-page="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Pengaturan</button>
       <button class="nav" data-page="logs"><svg viewBox="0 0 24 24"><path d="M4 5h16M4 10h16M4 15h10M4 20h7"/></svg>Log</button>
       <button class="nav" data-page="about"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>Tentang</button>
@@ -73,7 +75,7 @@
         <h3>Cara kerja</h3>
         <p>SSH ke VPS lewat <b>TCP 443</b> (menyamar seperti trafik HTTPS biasa) membuka SOCKS lokal. Helper <code>tunnelku-core</code> membuat interface <code>utun</code>, mengarahkan seluruh trafik laptop ke situ, lalu menyalurkan tiap koneksi lewat SOCKS tadi.</p>
         <p>Karena ditangkap di level interface, <b>semua aplikasi ikut</b> — bukan cuma yang mengikuti pengaturan proxy sistem. Jaringan lokal (IP privat, printer, NAS) dan domain yang dikecualikan tetap lewat jalur asli.</p>
-        <p class="hint">Butuh hak admin karena mengubah default route dan DNS macOS — tapi cuma sekali, lewat <b>Pengaturan → Akses admin</b>. Setelah itu nyala/mati tidak minta password lagi. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet. QUIC/HTTP3 tidak dilewatkan — browser otomatis mundur ke TCP biasa.</p>
+        <p class="hint">Butuh hak admin karena mengubah default route dan DNS macOS — tapi cuma sekali, lewat <b>Pengaturan → Izin sistem macOS</b>. Setelah itu nyala/mati tidak minta password lagi. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet. QUIC/HTTP3 tidak dilewatkan — browser otomatis mundur ke TCP biasa.</p>
       </div>
 
       <div class="card flat">
@@ -89,17 +91,24 @@
 
     <!-- PENGATURAN -->
     <section class="page" id="page-settings">
-      <header class="page-head"><div><h2>Pengaturan</h2><p class="muted">Koneksi ke VPS untuk VPN.</p></div></header>
+      <header class="page-head"><div><h2>Pengaturan</h2><p class="muted">Koneksi ke VPS dan izin sistem laptop ini.</p></div></header>
 
-      <form id="settingsForm" class="form" autocomplete="off">
+      <div class="card flat" id="vpsUserCard">
+        <h3>VPS</h3>
+        <dl class="kv" id="vpsUserInfo"></dl>
+        <p class="hint">Alamat VPS diatur admin dan ikut di dalam kode akses. Kalau berubah, minta kode akses baru ke admin.</p>
+      </div>
+
+      <form id="settingsForm" class="form hidden" autocomplete="off">
         <fieldset>
-          <legend>VPS</legend>
+          <legend>VPS (akses root admin)</legend>
           <label>Alamat VPS (IP / domain)<input name="vps.host" placeholder="203.0.113.10 atau vpn.domainmu.com" /></label>
           <div class="row">
             <label>User SSH<input name="vps.sshUser" placeholder="root" /></label>
             <label>Port SSH<input name="vps.sshPort" type="number" min="1" max="65535" /></label>
           </div>
           <label>SSH key<input name="vps.sshKey" placeholder="~/.ssh/id_ed25519" /></label>
+          <p class="hint">Hanya dipakai admin untuk Setup VPS dan mengelola pengguna. Pengguna VPN tidak memakai akses ini: mereka masuk sebagai user <code>tunnelku</code> dengan sertifikat.</p>
         </fieldset>
         <div class="actions">
           <button type="submit" class="btn">Simpan</button>
@@ -108,7 +117,7 @@
       </form>
 
       <div class="card flat">
-        <h3>Akses admin</h3>
+        <h3>Izin sistem macOS</h3>
         <dl class="kv" id="privInfo"></dl>
         <div class="actions">
           <button class="btn ghost" id="copyPrivCmd">Salin perintah Terminal</button>
@@ -119,6 +128,113 @@
         <p class="hint">Konsekuensinya: program lain yang berjalan sebagai pengguna ini bisa menjalankan helper tersebut sebagai root tanpa password. Aturannya dibatasi ke satu berkas milik root, dan bisa dicopot kapan saja lewat tombol di atas. Kalau dialog sistem terasa menakutkan, pakai <b>Salin perintah Terminal</b> lalu tempel di Terminal.</p>
       </div>
 
+    </section>
+
+    <!-- AKUN -->
+    <section class="page" id="page-account">
+      <header class="page-head"><div><h2>Akun</h2><p class="muted">Akses VPN atas nama email Anda.</p></div></header>
+
+      <div class="card flat" id="loginCard">
+        <h3>Masuk</h3>
+        <form id="loginForm" class="form" autocomplete="off">
+          <label>Email<input name="email" type="email" placeholder="nama@kantor.co.id" required /></label>
+          <label>Password<input name="password" type="password" minlength="8" required autocomplete="current-password" /></label>
+          <label id="confirmRow" class="hidden">Ulangi password<span class="sub">Email ini belum punya password di laptop ini: password di atas akan menjadi password akun Anda.</span><input name="confirm" type="password" minlength="8" autocomplete="new-password" /></label>
+          <div class="actions">
+            <button class="btn ghost" type="button" id="forgotBtn">Lupa password?</button>
+            <button class="btn primary" type="submit">Masuk</button>
+          </div>
+        </form>
+        <p class="hint">Pertama kali masuk di laptop ini, Anda menetapkan password sendiri (minimal 8 karakter). Admin memakai password yang sudah diatur di aplikasi.</p>
+        <p class="hint">TunnelKu membuat kunci khusus untuk laptop ini atas nama email tersebut. Kunci privatnya tidak pernah keluar dari laptop.</p>
+      </div>
+
+      <div id="accountView" class="hidden">
+        <div class="card flat">
+          <h3>Akun</h3>
+          <dl class="kv" id="accountInfo"></dl>
+          <div class="actions">
+            <button class="btn ghost" id="forgetBtn">Hapus dari laptop ini</button>
+            <button class="btn ghost" id="logoutBtn">Keluar / ganti akun</button>
+          </div>
+          <p class="hint">Keluar tidak menghapus apa pun: kunci dan kode akses email ini tetap tersimpan, jadi bisa masuk lagi tanpa persetujuan ulang.</p>
+        </div>
+
+        <div class="card flat hidden" id="unlockCard">
+          <h3>Buka fitur admin</h3>
+          <form id="unlockForm" class="form" autocomplete="off">
+            <label>Password admin<input name="password" type="password" required autocomplete="current-password" /></label>
+            <div class="actions"><button class="btn primary" type="submit">Buka</button></div>
+          </form>
+          <p class="hint">Fitur admin (Pengguna, Setup VPS) terkunci setiap kali TunnelKu dibuka ulang. VPN tetap bisa dipakai tanpa membukanya.</p>
+        </div>
+
+        <div class="card flat hidden" id="selfApproveCard">
+          <h3 id="selfTitle">Setujui laptop ini</h3>
+          <p id="selfText">Anda admin: akses laptop ini bisa disetujui langsung tanpa salin-tempel kode.</p>
+          <div class="actions">
+            <select id="selfDays" class="days"></select>
+            <button class="btn primary" id="selfApproveBtn">Setujui &amp; pasang</button>
+          </div>
+        </div>
+
+        <div class="card flat" id="requestCard">
+          <h3>1. Kirim kode permintaan ke admin</h3>
+          <textarea id="requestCode" class="code" rows="3" readonly></textarea>
+          <div class="actions"><button class="btn" id="copyRequest">Salin kode permintaan</button></div>
+          <p class="hint">Kode ini berisi email dan public key laptop ini, aman dikirim lewat WA/email. Admin membalas dengan kode akses.</p>
+        </div>
+
+        <div class="card flat" id="installCard">
+          <h3 id="installTitle">2. Tempel kode akses dari admin</h3>
+          <textarea id="accessCodeInput" class="code" rows="3" placeholder="TKAKSES1:…" spellcheck="false"></textarea>
+          <div class="actions"><button class="btn primary" id="installAccessBtn">Pasang kode akses</button></div>
+          <p class="hint" id="installHint"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- PENGGUNA (admin) -->
+    <section class="page" id="page-users">
+      <header class="page-head">
+        <div><h2>Pengguna</h2><p class="muted">Email yang boleh memakai VPN ini, beserta masa berlakunya.</p></div>
+        <button class="btn ghost" id="refreshUsers">Muat ulang</button>
+      </header>
+
+      <div id="usersError" class="banner hidden"></div>
+      <div id="caWarn" class="banner hidden"><strong>CA berbeda.</strong> VPS mempercayai kunci CA lain dari yang ada di laptop ini. Jalankan <b>Setup VPS otomatis</b> lagi; semua pengguna lalu perlu kode akses baru.</div>
+
+      <div class="cards two">
+        <div class="card">
+          <h3>Daftarkan email</h3>
+          <textarea id="newEmails" class="code" rows="3" placeholder="satu email per baris" spellcheck="false"></textarea>
+          <div class="actions"><button class="btn" id="addEmailsBtn">Daftarkan</button></div>
+        </div>
+        <div class="card">
+          <h3>Setujui permintaan</h3>
+          <textarea id="approveCode" class="code" rows="3" placeholder="TKMINTA1:…" spellcheck="false"></textarea>
+          <div class="actions">
+            <select id="approveDays" class="days"></select>
+            <button class="btn primary" id="approveBtn">Setujui</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card flat hidden" id="issuedCard">
+        <h3>Kode akses untuk <span id="issuedEmail"></span></h3>
+        <textarea id="issuedCode" class="code" rows="4" readonly></textarea>
+        <div class="actions"><button class="btn primary" id="copyIssued">Salin kode akses</button></div>
+        <p class="hint">Kirim ke pengguna tersebut. Kode ini hanya bisa dipakai di laptop yang membuat kode permintaannya.</p>
+      </div>
+
+      <div class="card flat">
+        <h3>Daftar pengguna</h3>
+        <table class="users">
+          <thead><tr><th>Email</th><th>Status</th><th>Berlaku sampai</th><th>Terakhir tersambung</th><th></th></tr></thead>
+          <tbody id="usersBody"><tr><td colspan="5" class="muted">Memuat…</td></tr></tbody>
+        </table>
+        <p class="hint">Hanya email terdaftar yang bisa disetujui. <b>Cabut</b> langsung memutus sesi VPN yang sedang berjalan; pengguna lain tersambung ulang otomatis dalam beberapa detik.</p>
+      </div>
     </section>
 
     <!-- LOG -->

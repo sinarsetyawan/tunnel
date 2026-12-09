@@ -9,6 +9,9 @@ const sys = require('./lib/system');
 const { Core, binaryPath } = require('./lib/core');
 const { killStray } = require('./lib/socks');
 const priv = require('./lib/privileged');
+const access = require('./lib/access');
+const users = require('./lib/users');
+const { hashPassword, verifyPassword } = require('./lib/password');
 const { TunSocksVpn, recoverStaleState: recoverStaleTunSocks } = require('./lib/tunSocksVpn');
 
 let win = null;
@@ -52,6 +55,51 @@ function ensureKeys() {
     store.save(cfg);
     log('Kunci WireGuard laptop dibuat.');
   }
+}
+
+// Email admin yang sudah memasukkan password di sesi ini (tidak disimpan ke disk).
+let adminUnlocked = '';
+const acct = () => access.accountStatus(cfg, { adminUnlocked });
+
+function requireAdmin() {
+  const e = access.normEmail(cfg.account.email);
+  if (!access.isAdmin(e)) throw new Error('Hanya admin yang bisa melakukan ini.');
+  if (adminUnlocked !== e) throw new Error('Masukkan password admin dulu di halaman Akun.');
+}
+
+// Salah password berkali-kali = jeda, supaya tidak bisa ditebak dengan mencoba terus.
+const MAX_TRIES = 5;
+const LOCK_MS = 30000;
+const failures = new Map();   // email -> { count, until }
+function failed(email) {
+  const f = failures.get(email) || { count: 0, until: 0 };
+  f.count += 1;
+  if (f.count >= MAX_TRIES) { f.until = Date.now() + LOCK_MS; f.count = 0; }
+  failures.set(email, f);
+  const left = f.until > Date.now() ? '' : ` (sisa ${MAX_TRIES - f.count} percobaan sebelum jeda)`;
+  throw new Error(`Password salah.${left}`);
+}
+
+// Admin: dicocokkan dengan hash di config/admins.json.
+// Pengguna: password ditetapkan saat pertama masuk di laptop ini (wajib diulang
+// sekali di kolom konfirmasi), lalu wajib setiap masuk.
+function checkPassword(email, password, confirm) {
+  const f = failures.get(email);
+  if (f && f.until > Date.now()) {
+    throw new Error(`Terlalu banyak salah password. Coba lagi dalam ${Math.ceil((f.until - Date.now()) / 1000)} detik.`);
+  }
+  if (access.isAdmin(email)) {
+    const h = access.adminPasswordHash(email);
+    if (!h) throw new Error(`Password admin untuk ${email} belum diatur. Jalankan: npm run admin:password -- ${email}`);
+    if (!verifyPassword(password, h)) failed(email);
+  } else {
+    const h = access.userPasswordHash(email);
+    if (!h) {
+      if (password !== confirm) throw new Error('Kedua password tidak sama. Ketik ulang.');
+      access.setUserPasswordHash(email, hashPassword(password));
+    } else if (!verifyPassword(password, h)) failed(email);
+  }
+  failures.delete(email);
 }
 
 async function guard(fn) {
@@ -129,6 +177,7 @@ function registerIpc() {
   ipcMain.handle('config:save', (_e, patch) => guard(async () => {
     const next = store.merge(cfg, patch);
     next.keys = cfg.keys;                         // tidak bisa diubah dari tampilan
+    next.account = cfg.account;                   // lewat account:login / account:logout
     next.serverPublicKey = typeof patch.serverPublicKey === 'string' ? patch.serverPublicKey.trim() : cfg.serverPublicKey;
     next.services = (next.services || []).map((s) => ({ domain: String(s.domain).trim().toLowerCase(), port: Number(s.port) }));
     next.vps.sshPort = Number(next.vps.sshPort);
@@ -158,11 +207,149 @@ function registerIpc() {
   ipcMain.handle('tunnel:disconnect', () => guard(disconnect));
 
   ipcMain.handle('vps:provision', () => guard(async () => {
+    requireAdmin();
     const errs = store.validate(cfg);
+    if (!cfg.vps.host) errs.push('Isi dulu alamat VPS.');
     if (errs.length) throw new Error(errs.join('\n'));
-    await vps.provision(cfg, log);
-    log('VPS siap untuk VPN. Kembali ke Beranda lalu nyalakan.');
+    // Kunci CA dibuat sekali di laptop admin; VPS hanya menerima public key-nya.
+    const caPub = await access.ensureCa();
+    await vps.provision(cfg, log, { caPub });
+    log('VPS siap untuk VPN. Setujui akses laptop ini di halaman Akun, lalu nyalakan dari Beranda.');
     return publicCfg();
+  }));
+
+  // ---------- akun (semua pengguna) ----------
+  ipcMain.handle('account:status', () => acct());
+  // Untuk form Masuk: email ini sudah punya password di laptop ini? (kalau belum,
+  // kolom "Ulangi password" ditampilkan)
+  ipcMain.handle('account:check', (_e, email) => {
+    const e = access.normEmail(email);
+    return { admin: access.isAdmin(e), hasPassword: access.isAdmin(e) || Boolean(access.userPasswordHash(e)) };
+  });
+  ipcMain.handle('account:login', (_e, email, password, confirm) => guard(async () => {
+    const e = access.normEmail(email);
+    if (!store.RE.email.test(e)) throw new Error('Email tidak valid.');
+    if (tunSocksVpn.running || tunSocksVpn.wanted) throw new Error('Matikan VPN dulu sebelum ganti akun.');
+    checkPassword(e, password, confirm);
+    await access.ensureUserKey(e);   // kunci lama email ini dipakai lagi kalau sudah ada
+    cfg.account = { email: e };
+    adminUnlocked = access.isAdmin(e) ? e : '';
+    store.save(cfg);
+    log(`Masuk sebagai ${e}${access.isAdmin(e) ? ' (admin)' : ''}.`);
+    return acct();
+  }));
+  // Admin yang masih masuk dari sesi sebelumnya: buka fitur admin dengan password.
+  ipcMain.handle('account:unlock', (_e, password) => guard(async () => {
+    const e = access.normEmail(cfg.account.email);
+    if (!access.isAdmin(e)) throw new Error('Akun ini bukan admin.');
+    checkPassword(e, password, password);
+    adminUnlocked = e;
+    log(`Fitur admin dibuka untuk ${e}.`);
+    return acct();
+  }));
+  // Lupa password (pengguna biasa): hapus password BESERTA kunci & sertifikat email
+  // itu di laptop ini. Kalau cuma password yang dihapus, siapa pun di depan laptop
+  // bisa meresetnya lalu memakai VPN atas nama orang lain - jadi wajib disetujui
+  // admin lagi.
+  ipcMain.handle('account:forgot', (_e, email) => guard(async () => {
+    const e = access.normEmail(email);
+    if (!store.RE.email.test(e)) throw new Error('Isi email dulu.');
+    if (access.isAdmin(e)) throw new Error(`Password admin diatur ulang di Terminal: npm run admin:password -- ${e}`);
+    if (access.normEmail(cfg.account.email) === e) {
+      if (tunSocksVpn.running || tunSocksVpn.wanted) await tunSocksVpn.stop(log);
+      cfg.account = { email: '' };
+      store.save(cfg);
+    }
+    access.removeUserKey(e);
+    failures.delete(e);
+    log(`Lupa password: data ${e} di laptop ini dihapus. Masuk lagi dengan password baru, lalu minta persetujuan ulang ke admin.`);
+    return acct();
+  }));
+
+  // forget=false: cuma ganti akun; kunci & kode akses email ini tetap di laptop, jadi
+  // bisa masuk lagi tanpa persetujuan ulang. forget=true: hapus semuanya.
+  ipcMain.handle('account:logout', (_e, forget) => guard(async () => {
+    if (tunSocksVpn.running || tunSocksVpn.wanted) await tunSocksVpn.stop(log);
+    const e = cfg.account.email;
+    if (forget) access.removeUserKey(e);
+    log(forget ? `Akun ${e} dihapus dari laptop ini (kunci & kode akses).` : `Keluar dari ${e || 'akun'}.`);
+    cfg.account = { email: '' };
+    adminUnlocked = '';
+    store.save(cfg);
+    return acct();
+  }));
+  ipcMain.handle('account:install', (_e, code) => guard(async () => {
+    const r = await access.installAccess(code, cfg.account.email);
+    log(`Kode akses terpasang untuk ${cfg.account.email}: berlaku sampai ${new Date(r.info.validTo).toLocaleDateString('id-ID')} (serial ${r.info.serial}).`);
+    return acct();
+  }));
+
+  // ---------- pengguna (khusus admin) ----------
+  // Peran admin dicek juga di sini, bukan cuma di tampilan.
+  const adminOp = (fn) => guard(async () => { requireAdmin(); return fn(); });
+  const listUsers = async () => {
+    const [{ reg, remoteCa, lastSeen }, localCa] = await Promise.all([users.load(cfg), access.ensureCa()]);
+    return {
+      users: Object.values(reg.users).map((u) => access.userView(u, lastSeen)).sort((a, b) => a.email.localeCompare(b.email)),
+      caMismatch: remoteCa !== localCa,
+      validDays: access.VALID_DAYS
+    };
+  };
+  // signs=true: operasi yang menandatangani sertifikat. CA di laptop ini harus sama
+  // dengan yang dipercaya VPS; kalau tidak (mis. admin di laptop kedua yang belum
+  // punya salinan CA), sertifikatnya pasti ditolak VPS - lebih baik gagal di sini.
+  const mutate = async (fn, opts = {}) => {
+    const { reg, remoteCa } = await users.load(cfg);
+    if (opts.signs && remoteCa !== await access.ensureCa()) {
+      throw new Error('Kunci CA di laptop ini berbeda dengan yang dipercaya VPS. Salin folder ~/.tunnelku/ca dari laptop admin utama, atau jalankan Setup VPS lagi (semua pengguna lalu perlu kode akses baru).');
+    }
+    const result = await fn(reg);
+    await users.save(cfg, reg, opts);
+    return result;
+  };
+  ipcMain.handle('users:list', () => adminOp(listUsers));
+  ipcMain.handle('users:add', (_e, emails) => adminOp(async () => {
+    const added = await mutate((reg) => access.addEmails(reg, String(emails || '').split(/[\s,;]+/)));
+    if (added.length) log(`Email didaftarkan: ${added.join(', ')}.`);
+    return { ...(await listUsers()), added };
+  }));
+  ipcMain.handle('users:approve', (_e, code, days) => adminOp(async () => {
+    const req = await access.parseRequest(code);
+    const accessCode = await mutate((reg) => access.approve(reg, req, days, cfg.vps.host), { signs: true });
+    log(`Akses disetujui: ${req.email}, ${days} hari (kunci ${req.fp}).`);
+    return { ...(await listUsers()), email: req.email, accessCode };
+  }));
+  ipcMain.handle('users:renew', (_e, email, days) => adminOp(async () => {
+    const accessCode = await mutate((reg) => {
+      const u = reg.users[access.normEmail(email)];
+      if (!u || !u.pub) throw new Error('Pengguna ini belum pernah disetujui; minta kode permintaannya.');
+      return access.approve(reg, { email: u.email, pub: u.pub, fp: u.fp }, days, cfg.vps.host);
+    }, { signs: true });
+    log(`Akses diperpanjang: ${email}, ${days} hari.`);
+    return { ...(await listUsers()), email: access.normEmail(email), accessCode };
+  }));
+  ipcMain.handle('users:revoke', (_e, email) => adminOp(async () => {
+    await mutate((reg) => access.revoke(reg, access.normEmail(email)), { kick: true });
+    log(`Akses dicabut: ${email}. Sesi VPN yang sedang jalan diputus; pengguna lain tersambung ulang otomatis.`);
+    return listUsers();
+  }));
+  ipcMain.handle('users:remove', (_e, email) => adminOp(async () => {
+    await mutate((reg) => access.removeUser(reg, access.normEmail(email)), { kick: true });
+    log(`Pengguna dihapus dari daftar: ${email}.`);
+    return listUsers();
+  }));
+  // Admin menyetujui laptopnya sendiri dalam satu klik (tanpa salin-tempel kode).
+  ipcMain.handle('users:approveSelf', (_e, days) => adminOp(async () => {
+    const st = await acct();
+    if (!st.requestCode) throw new Error('Masuk dulu dengan email di halaman Akun.');
+    const req = await access.parseRequest(st.requestCode);
+    const accessCode = await mutate((reg) => {
+      access.addEmails(reg, [req.email]);
+      return access.approve(reg, req, days, cfg.vps.host);
+    }, { signs: true });
+    await access.installAccess(accessCode, cfg.account.email);
+    log(`Akses laptop ini disetujui & dipasang: ${req.email}, ${days} hari.`);
+    return acct();
   }));
 
   ipcMain.handle('keys:regenerate', () => guard(async () => {
@@ -185,7 +372,9 @@ function registerIpc() {
 
   ipcMain.handle('tunsocks:start', () => guardVpn(async () => {
     try {
-      await tunSocksVpn.start(cfg, log);
+      const target = access.tunnelTarget(cfg, await acct());
+      if (target.via === 'root') log('Belum ada sertifikat untuk laptop ini: memakai akses root admin dari Pengaturan.');
+      await tunSocksVpn.start(cfg, log, target);
     } catch (e) {
       // Toast di UI cuma tampil beberapa detik; catat juga di log supaya penyebabnya
       // tetap bisa dibaca belakangan.
