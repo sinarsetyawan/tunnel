@@ -5,7 +5,9 @@ package main
 // pustaka luar, karena yang dibutuhkan cuma perintah CONNECT.
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -38,7 +40,144 @@ var socksErrText = map[byte]string{
 type socksDialer struct {
 	proxy   string        // "127.0.0.1:1080"
 	timeout time.Duration // batas waktu untuk menyambung + negosiasi
+
+	// Kolam koneksi "hangat" (lihat startPool). nil = tanpa kolam.
+	pool chan warmConn
+	kick chan struct{}
 }
+
+// Koneksi ke proxy yang salam SOCKS-nya sudah selesai, tinggal CONNECT.
+type warmConn struct {
+	c  net.Conn
+	at time.Time
+}
+
+const (
+	// Koneksi hangat yang terlalu lama menganggur dibuang: ssh bisa sudah
+	// tersambung ulang sehingga kanal lamanya mati.
+	warmMaxAge       = 45 * time.Second
+	warmMaxRetryWait = 10 * time.Second
+)
+
+// Kenapa kolam: tiap koneksi baru lewat `ssh -L` + microsocks butuh tiga kali
+// bolak-balik ke VPS sebelum data aplikasi boleh lewat - membuka kanal SSH, salam
+// SOCKS, lalu CONNECT. Dengan VPS yang jauh (RTT 200-350 ms) itu hampir 1 detik
+// per koneksi. Dua yang pertama tidak bergantung pada tujuan, jadi bisa dikerjakan
+// lebih dulu di latar belakang; saat koneksi sungguhan datang tinggal CONNECT.
+//
+// Tidak memakai pipelining (salam + CONNECT dikirim sekaligus) karena microsocks
+// memproses satu recv() per tahap: byte CONNECT yang ikut di recv salam terbuang.
+func (d *socksDialer) startPool(ctx context.Context, size int) {
+	if size <= 0 {
+		return
+	}
+	d.pool = make(chan warmConn, size)
+	d.kick = make(chan struct{}, 1)
+	go func() {
+		wait := time.Second
+		tick := time.NewTicker(5 * time.Second)
+		defer tick.Stop()
+		defer func() {
+			for {
+				select {
+				case w := <-d.pool:
+					w.c.Close()
+				default:
+					return
+				}
+			}
+		}()
+		for {
+			for len(d.pool) < cap(d.pool) && ctx.Err() == nil {
+				c, err := d.greet()
+				if err != nil {
+					// Jalur sedang bermasalah: jangan memburu proxy terus-menerus.
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(wait):
+					}
+					if wait *= 2; wait > warmMaxRetryWait {
+						wait = warmMaxRetryWait
+					}
+					continue
+				}
+				wait = time.Second
+				d.pool <- warmConn{c, time.Now()}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-d.kick:
+			case <-tick.C:
+				d.evictStale()
+			}
+		}
+	}()
+}
+
+func (d *socksDialer) refill() {
+	if d.kick != nil {
+		select {
+		case d.kick <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// evictStale membuang koneksi hangat yang terlalu tua; kolam diisi lagi sesudahnya.
+func (d *socksDialer) evictStale() {
+	for i := len(d.pool); i > 0; i-- {
+		select {
+		case w := <-d.pool:
+			if time.Since(w.at) > warmMaxAge || !alive(w.c) {
+				w.c.Close()
+			} else {
+				d.pool <- w
+			}
+		default:
+			return
+		}
+	}
+}
+
+// takeWarm mengambil koneksi hangat yang masih hidup, atau nil.
+func (d *socksDialer) takeWarm() net.Conn {
+	if d.pool == nil {
+		return nil
+	}
+	defer d.refill()
+	for {
+		select {
+		case w := <-d.pool:
+			if time.Since(w.at) <= warmMaxAge && alive(w.c) {
+				return w.c
+			}
+			w.c.Close()
+		default:
+			return nil
+		}
+	}
+}
+
+// alive: koneksi yang sudah ditutup ujung sana langsung memberi EOF; yang masih
+// hidup cuma kehabisan waktu menunggu (proxy belum mengirim apa pun).
+func alive(c net.Conn) bool {
+	if err := c.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+		return false
+	}
+	var b [1]byte
+	_, err := c.Read(b[:])
+	c.SetReadDeadline(time.Time{})
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// socksRefused: proxy menjawab tapi menolak tujuan - bukan masalah jalur, jadi
+// tidak perlu dicoba ulang dengan koneksi lain.
+type socksRefused struct{ msg string }
+
+func (e *socksRefused) Error() string { return e.msg }
 
 // DialAddrPort menyambung ke alamat IP:port tujuan lewat proxy SOCKS5.
 func (d *socksDialer) DialAddrPort(dst netip.AddrPort) (net.Conn, error) {
@@ -65,42 +204,75 @@ func (d *socksDialer) DialHostPort(host string, port uint16) (net.Conn, error) {
 	return d.dial(socksDomain, append([]byte{byte(len(host))}, host...), port, fmt.Sprintf("%s:%d", host, port))
 }
 
-func (d *socksDialer) dial(atyp byte, addrBytes []byte, port uint16, label string) (net.Conn, error) {
-	timeout := d.timeout
-	if timeout <= 0 {
-		timeout = 10 * time.Second
+func (d *socksDialer) limit() time.Duration {
+	if d.timeout <= 0 {
+		return 10 * time.Second
 	}
+	return d.timeout
+}
+
+func (d *socksDialer) dial(atyp byte, addrBytes []byte, port uint16, label string) (net.Conn, error) {
+	req := make([]byte, 0, 4+len(addrBytes)+2)
+	req = append(req, socksVersion, socksConnect, 0x00, atyp)
+	req = append(req, addrBytes...)
+	req = binary.BigEndian.AppendUint16(req, port)
+
+	if c := d.takeWarm(); c != nil {
+		conn, err := d.connect(c, req, label)
+		var refused *socksRefused
+		if err == nil || errors.As(err, &refused) {
+			return conn, err
+		}
+		// Kanal hangat ternyata mati (mis. ssh baru tersambung ulang): coba sekali
+		// lagi dengan koneksi baru.
+	}
+	c, err := d.greet()
+	if err != nil {
+		return nil, err
+	}
+	return d.connect(c, req, label)
+}
+
+// greet membuka koneksi ke proxy dan menyelesaikan salam SOCKS (tanpa autentikasi).
+func (d *socksDialer) greet() (net.Conn, error) {
+	timeout := d.limit()
 	c, err := net.DialTimeout("tcp", d.proxy, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("tidak bisa menghubungi proxy SOCKS %s: %w", d.proxy, err)
 	}
+	if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
+		c.Close()
+		return nil, err
+	}
+	// Salam pembuka: versi 5, 1 metode, tanpa autentikasi
+	if _, err := c.Write([]byte{socksVersion, 0x01, socksNoAuth}); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("gagal mengirim salam SOCKS: %w", err)
+	}
+	var hello [2]byte
+	if _, err := io.ReadFull(c, hello[:]); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("proxy SOCKS tidak menjawab salam: %w", err)
+	}
+	if hello[0] != socksVersion || hello[1] != socksNoAuth {
+		c.Close()
+		return nil, fmt.Errorf("proxy SOCKS menolak metode tanpa-autentikasi (balasan %02x %02x)", hello[0], hello[1])
+	}
+	c.SetDeadline(time.Time{})
+	return c, nil
+}
+
+// connect mengirim CONNECT lewat koneksi yang salamnya sudah selesai.
+func (d *socksDialer) connect(c net.Conn, req []byte, label string) (net.Conn, error) {
 	ok := false
 	defer func() {
 		if !ok {
 			c.Close()
 		}
 	}()
-	if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
+	if err := c.SetDeadline(time.Now().Add(d.limit())); err != nil {
 		return nil, err
 	}
-
-	// Salam pembuka: versi 5, 1 metode, tanpa autentikasi
-	if _, err := c.Write([]byte{socksVersion, 0x01, socksNoAuth}); err != nil {
-		return nil, fmt.Errorf("gagal mengirim salam SOCKS: %w", err)
-	}
-	var hello [2]byte
-	if _, err := io.ReadFull(c, hello[:]); err != nil {
-		return nil, fmt.Errorf("proxy SOCKS tidak menjawab salam: %w", err)
-	}
-	if hello[0] != socksVersion || hello[1] != socksNoAuth {
-		return nil, fmt.Errorf("proxy SOCKS menolak metode tanpa-autentikasi (balasan %02x %02x)", hello[0], hello[1])
-	}
-
-	// Permintaan CONNECT
-	req := make([]byte, 0, 4+len(addrBytes)+2)
-	req = append(req, socksVersion, socksConnect, 0x00, atyp)
-	req = append(req, addrBytes...)
-	req = binary.BigEndian.AppendUint16(req, port)
 	if _, err := c.Write(req); err != nil {
 		return nil, fmt.Errorf("gagal mengirim CONNECT ke %s: %w", label, err)
 	}
@@ -117,7 +289,7 @@ func (d *socksDialer) dial(atyp byte, addrBytes []byte, port uint16, label strin
 		if msg == "" {
 			msg = fmt.Sprintf("kode %02x", rep[1])
 		}
-		return nil, fmt.Errorf("SOCKS menolak koneksi ke %s: %s", label, msg)
+		return nil, &socksRefused{fmt.Sprintf("SOCKS menolak koneksi ke %s: %s", label, msg)}
 	}
 	// Buang BND.ADDR + BND.PORT yang menyertai balasan
 	var skip int

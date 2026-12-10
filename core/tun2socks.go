@@ -21,9 +21,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -63,6 +61,9 @@ const (
 	// Selama masih ada koneksi sungguhan yang berhasil tersambung lewat VPS dalam
 	// kurun ini, jalur jelas hidup dan tidak perlu diuji sama sekali.
 	socksGoodFor = 25 * time.Second
+	// Jumlah koneksi SOCKS "hangat" yang disiapkan (lihat socksDialer.startPool).
+	// Tiap koneksi hanya satu kanal SSH + satu thread microsocks yang menganggur.
+	socksWarmPool = 4
 )
 
 // Jaringan lokal/privat yang secara bawaan TIDAK dilewatkan tunnel: printer, NAS,
@@ -98,6 +99,7 @@ type tunSocksStack struct {
 	bypassDomains  []string
 	split          *splitRoutes
 	directResolver netip.AddrPort
+	dnsCache       *dnsCache // nil = tanpa cache
 	active         atomic.Int64
 	opened         atomic.Int64
 	failed         atomic.Int64
@@ -282,7 +284,14 @@ func (t *tunSocksStack) dnsQuery(query []byte, resolver netip.AddrPort) ([]byte,
 	if isLocalDest(resolver.Addr()) {
 		return dnsOverUDPDirect(query, resolver)
 	}
-	return t.dnsOverTCP(query, resolver)
+	if resp := t.dnsCache.get(query); resp != nil {
+		return resp, nil
+	}
+	resp, err := t.dnsOverTCP(query, resolver)
+	if err == nil {
+		t.dnsCache.put(query, resp)
+	}
+	return resp, err
 }
 
 // dnsBypass menangani nama yang dikecualikan pengguna: jawabannya diambil lewat
@@ -442,8 +451,8 @@ type tunDevice interface {
 // tetap jalan di jaringan yang memblokir UDP. Butuh hak admin: membuat utun,
 // mengubah default route, dan mengatur DNS.
 func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
-	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("mode tunsocks cuma didukung di macOS")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		return fmt.Errorf("mode tunsocks cuma didukung di macOS dan Windows")
 	}
 	if cfg.SocksProxy == "" {
 		return fmt.Errorf("alamat proxy SOCKS belum diisi")
@@ -478,7 +487,7 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 	origResolvers := systemResolvers()
 	split := newSplitRoutes(origGw, emit)
 
-	tunDev, err := tun.CreateTUN("utun", cfg.MTU)
+	tunDev, err := tun.CreateTUN(tunName, cfg.MTU)
 	if err != nil {
 		return fmt.Errorf("gagal membuat TUN device (butuh hak admin): %w", err)
 	}
@@ -488,24 +497,23 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 		return fmt.Errorf("gagal membaca nama interface TUN: %w", err)
 	}
 
-	bypass := cfg.BypassCIDRs
-	if len(bypass) == 0 {
-		bypass = defaultBypassCIDRs
+	bypassList := cfg.BypassCIDRs
+	if len(bypassList) == 0 {
+		bypassList = defaultBypassCIDRs
 	}
+	bypass := parsePrefixes(bypassList, false, emit)
+	excludes := parsePrefixes(cfg.ExcludeIPs, true, emit)
 
 	teardown := func() {
-		runQuiet("route", "delete", "-net", "0.0.0.0/1", "-interface", name)
-		runQuiet("route", "delete", "-net", "128.0.0.0/1", "-interface", name)
-		for _, cidr := range bypass {
-			runQuiet("route", "delete", "-net", cidr)
+		tunUnroute(tunDev, name)
+		for _, p := range bypass {
+			unpinRoute(p)
 		}
-		for _, ip := range cfg.ExcludeIPs {
-			runQuiet("route", "delete", "-host", ip)
+		for _, p := range excludes {
+			unpinRoute(p)
 		}
 		split.teardown()
-		if cfg.NetworkService != "" {
-			runQuiet("networksetup", "-setdnsservers", cfg.NetworkService, "Empty")
-		}
+		resetSystemDNS(cfg.NetworkService)
 	}
 	fail := func(format string, a ...any) error {
 		teardown()
@@ -525,12 +533,12 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 	// hitam sementara default route masih mengarah ke tunnel, dan seluruh koneksi
 	// mati tanpa ada yang menyadarinya. Lihat pemantau di loop status di bawah.
 	//
-	// Rute dihapus dulu sebelum dipasang: route(8) menolak menimpa rute yang sudah
-	// ada, jadi tanpa ini pemasangan ulang ke gateway baru tidak pernah berhasil.
+	// pinRoute menghapus rute lama dulu sebelum memasang: route(8) menolak menimpa
+	// rute yang sudah ada, jadi tanpa itu pemasangan ulang ke gateway baru gagal.
 	pinRoutes := func(gw string, verbose bool) {
-		for _, ip := range cfg.ExcludeIPs {
-			runQuiet("route", "delete", "-host", ip)
-			if err := run("route", "add", "-host", ip, gw); err != nil {
+		for _, p := range excludes {
+			ip := p.Addr().String()
+			if err := pinRoute(p, gw); err != nil {
 				emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Gagal menambah rute pengecualian %s: %v", ip, err)})
 			} else if verbose {
 				emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf("Rute pengecualian: %s lewat %s", ip, gw)})
@@ -539,40 +547,36 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 		// Jaringan lokal lebih spesifik daripada 0.0.0.0/1 dan 128.0.0.0/1, jadi
 		// menang di tabel rute. Subnet yang terhubung langsung sudah punya rute
 		// sendiri yang lebih spesifik lagi, jadi tidak terganggu.
-		for _, cidr := range bypass {
-			runQuiet("route", "delete", "-net", cidr)
-			if err := run("route", "add", "-net", cidr, gw); err != nil {
-				emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Gagal mengecualikan jaringan lokal %s: %v", cidr, err)})
+		for _, p := range bypass {
+			if err := pinRoute(p, gw); err != nil {
+				emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Gagal mengecualikan jaringan lokal %s: %v", p, err)})
 			}
 		}
 	}
 	pinRoutes(origGw, true)
 
-	if err := run("ifconfig", name, "inet", tunIP, tunIP, "netmask", "255.255.255.255", "up"); err != nil {
-		return fail("gagal mengatur IP interface %s: %v", name, err)
-	}
-	if err := run("route", "add", "-net", "0.0.0.0/1", "-interface", name); err != nil {
-		return fail("gagal menambah rute 0.0.0.0/1: %v", err)
-	}
-	if err := run("route", "add", "-net", "128.0.0.0/1", "-interface", name); err != nil {
-		return fail("gagal menambah rute 128.0.0.0/1: %v", err)
+	if err := tunConfigure(tunDev, name, tunIP, cfg.MTU); err != nil {
+		return fail("%v", err)
 	}
 	emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf(
-		"Jaringan lokal tetap lewat jalur asli (%s): %s", origIface, strings.Join(bypass, ", "))})
+		"Jaringan lokal tetap lewat jalur asli (%s): %s", origIface, strings.Join(bypassList, ", "))})
 	dns := cfg.DNSServers
 	if len(dns) == 0 {
 		dns = []string{"1.1.1.1", "1.0.0.1"}
 	}
-	if cfg.NetworkService != "" {
-		if err := run("networksetup", append([]string{"-setdnsservers", cfg.NetworkService}, dns...)...); err != nil {
-			emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Gagal mengatur DNS: %v", err)})
-		}
+	if err := setSystemDNS(tunDev, cfg.NetworkService, dns); err != nil {
+		emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Gagal mengatur DNS: %v", err)})
 	}
 
-	ts, err := newTunSocksStack(uint32(cfg.MTU), &socksDialer{proxy: cfg.SocksProxy, timeout: socksDialTimeout}, emit)
+	dialer := &socksDialer{proxy: cfg.SocksProxy, timeout: socksDialTimeout}
+	ts, err := newTunSocksStack(uint32(cfg.MTU), dialer, emit)
 	if err != nil {
 		return fail("gagal menyiapkan TCP/IP stack: %v", err)
 	}
+	// Latensi rendah: koneksi SOCKS disiapkan lebih dulu dan jawaban DNS disimpan,
+	// supaya tiap koneksi baru tidak menunggu bolak-balik ke VPS berkali-kali.
+	dialer.startPool(ctx, socksWarmPool)
+	ts.dnsCache = newDNSCache()
 	if len(bypassDomains) > 0 {
 		ts.bypassDomains = bypassDomains
 		ts.split = split
@@ -702,21 +706,6 @@ func pickDirectResolver(resolvers []netip.Addr, split *splitRoutes) netip.AddrPo
 	return netip.AddrPort{}
 }
 
-// physicalDefaultRoutes membaca semua default route milik interface fisik,
-// mengabaikan interface tunnel kita sendiri. Hasilnya berurutan sesuai tabel rute,
-// jadi yang pertama adalah jalur yang dipakai kernel.
-//
-// Sengaja tidak memakai defaultRoute() yang menjalankan "route -n get default":
-// saat tunnel aktif, rute 0.0.0.0/1 lebih spesifik daripada 0.0.0.0/0 sehingga
-// route(8) menjawab dengan utun milik kita, bukan jalur asli yang mau diperiksa.
-func physicalDefaultRoutes(excludeIface string) [][2]string {
-	out, err := exec.Command("netstat", "-rnf", "inet").CombinedOutput()
-	if err != nil {
-		return nil
-	}
-	return parseDefaultRoutes(string(out), excludeIface)
-}
-
 // parseDefaultRoutes dipisah dari pemanggilan netstat supaya bisa diuji tanpa
 // bergantung pada kondisi jaringan mesin yang menjalankan tes.
 func parseDefaultRoutes(out, excludeIface string) [][2]string {
@@ -778,15 +767,36 @@ func CleanupTunSocks(st CleanupState, emit Emitter) {
 	if st.Pid > 0 {
 		// Beri kesempatan prosesnya membongkar sendiri dulu - itu lebih lengkap
 		// daripada yang bisa kita tebak dari luar (rute pengecualian, split route).
-		runQuiet("kill", "-TERM", strconv.Itoa(st.Pid))
+		stopPid(st.Pid)
 		time.Sleep(1500 * time.Millisecond)
 	}
-	if st.Iface != "" {
-		runQuiet("route", "delete", "-net", "0.0.0.0/1", "-interface", st.Iface)
-		runQuiet("route", "delete", "-net", "128.0.0.0/1", "-interface", st.Iface)
-	}
-	if st.NetworkService != "" {
-		runQuiet("networksetup", "-setdnsservers", st.NetworkService, "Empty")
-	}
+	cleanupLeftovers(st)
 	emit(Event{Type: "log", Level: "info", Msg: "Sisa pengaturan jaringan dari sesi sebelumnya sudah dibersihkan."})
+}
+
+// parsePrefixes: daftar IP (host=true) atau CIDR dari konfigurasi. Yang tidak
+// terbaca dilewati dengan peringatan, sama seperti route(8) yang menolaknya.
+func parsePrefixes(list []string, host bool, emit Emitter) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range list {
+		var p netip.Prefix
+		var err error
+		if host {
+			var a netip.Addr
+			if a, err = netip.ParseAddr(s); err == nil {
+				p = netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen())
+			}
+		} else {
+			p, err = netip.ParsePrefix(s)
+			p = p.Masked()
+		}
+		if err != nil || !p.Addr().Is4() {
+			if emit != nil {
+				emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf("Alamat %q dilewati: bukan IPv4 yang valid.", s)})
+			}
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }

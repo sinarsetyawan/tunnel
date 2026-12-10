@@ -13,7 +13,6 @@ package main
 import (
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"strings"
 	"sync"
 
@@ -170,10 +169,9 @@ func (s *splitRoutes) add(a netip.Addr) {
 	s.log("info", fmt.Sprintf("Lewat jalur asli (bukan VPS): %s", a))
 }
 
-// pin memanggil route(8). Pemanggil harus sudah memegang s.mu.
+// pin memasang rute host lewat gateway asli. Pemanggil harus sudah memegang s.mu.
 func (s *splitRoutes) pin(a netip.Addr) error {
-	runQuiet("route", "delete", "-host", a.String())
-	return run("route", "add", "-host", a.String(), s.gw)
+	return pinRoute(netip.PrefixFrom(a, 32), s.gw)
 }
 
 // setGateway memasang ulang seluruh rute ke gateway baru setelah laptop berpindah
@@ -205,24 +203,10 @@ func (s *splitRoutes) teardown() {
 	defer s.mu.Unlock()
 	for a := range s.ips {
 		if a.Is4() {
-			runQuiet("route", "delete", "-host", a.String())
+			unpinRoute(netip.PrefixFrom(a, 32))
 		}
 	}
 	s.ips = map[netip.Addr]bool{}
-}
-
-// systemResolvers membaca resolver DNS yang sedang dipakai macOS. Harus dipanggil
-// SEBELUM tunnel menimpa pengaturan DNS, karena setelah itu yang terbaca adalah
-// resolver milik tunnel sendiri.
-//
-// Dipakai untuk menjawab domain yang dikecualikan: nama internal kantor umumnya
-// hanya dikenal oleh resolver jaringan itu sendiri, bukan oleh resolver publik.
-func systemResolvers() []netip.Addr {
-	out, err := exec.Command("scutil", "--dns").CombinedOutput()
-	if err != nil {
-		return nil
-	}
-	return parseScutilResolvers(string(out))
 }
 
 func parseScutilResolvers(out string) []netip.Addr {

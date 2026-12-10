@@ -597,28 +597,6 @@ func resolveEndpointCandidates(host, port string) ([]string, error) {
 	return out, nil
 }
 
-// defaultRoute membaca gateway & interface default route saat ini, sebelum diubah -
-// supaya trafik ke VPS sendiri bisa dikecualikan dari tunnel (hindari loop).
-func defaultRoute() (gateway, iface string, err error) {
-	out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
-	if err != nil {
-		return "", "", fmt.Errorf("%s: %w", strings.TrimSpace(string(out)), err)
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if g, ok := strings.CutPrefix(line, "gateway:"); ok {
-			gateway = strings.TrimSpace(g)
-		}
-		if i, ok := strings.CutPrefix(line, "interface:"); ok {
-			iface = strings.TrimSpace(i)
-		}
-	}
-	if gateway == "" || iface == "" {
-		return "", "", fmt.Errorf("tidak menemukan default route")
-	}
-	return gateway, iface, nil
-}
-
 func run(name string, args ...string) error {
 	out, err := exec.Command(name, args...).CombinedOutput()
 	if err != nil {

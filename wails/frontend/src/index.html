@@ -75,7 +75,8 @@
         <h3>Cara kerja</h3>
         <p>SSH ke VPS lewat <b>TCP 443</b> (menyamar seperti trafik HTTPS biasa) membuka SOCKS lokal. Helper <code>tunnelku-core</code> membuat interface <code>utun</code>, mengarahkan seluruh trafik laptop ke situ, lalu menyalurkan tiap koneksi lewat SOCKS tadi.</p>
         <p>Karena ditangkap di level interface, <b>semua aplikasi ikut</b> — bukan cuma yang mengikuti pengaturan proxy sistem. Jaringan lokal (IP privat, printer, NAS) dan domain yang dikecualikan tetap lewat jalur asli.</p>
-        <p class="hint">Butuh hak admin karena mengubah default route dan DNS macOS — tapi cuma sekali, lewat <b>Pengaturan → Izin sistem macOS</b>. Setelah itu nyala/mati tidak minta password lagi. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet. QUIC/HTTP3 tidak dilewatkan — browser otomatis mundur ke TCP biasa.</p>
+        <p class="hint win-only">Butuh hak administrator karena membuat adapter jaringan virtual (Wintun) dan mengubah rute &amp; DNS Windows: TunnelKu meminta izin lewat dialog Windows (UAC) setiap kali dibuka. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet.</p>
+        <p class="hint mac-only">Butuh hak admin karena mengubah default route dan DNS macOS — tapi cuma sekali, lewat <b>Pengaturan → Izin sistem macOS</b>. Setelah itu nyala/mati tidak minta password lagi. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet. QUIC/HTTP3 tidak dilewatkan — browser otomatis mundur ke TCP biasa.</p>
       </div>
 
       <div class="card flat">
@@ -116,7 +117,12 @@
         </div>
       </form>
 
-      <div class="card flat">
+      <div class="card flat win-only">
+        <h3>Hak administrator Windows</h3>
+        <p class="hint">TunnelKu meminta hak administrator lewat dialog Windows (UAC) setiap kali dibuka. Helper <code>tunnelku-core.exe</code> dan driver <code>wintun.dll</code> dipasang otomatis ke <code>C:\Program Files\TunnelKu</code> saat VPN pertama kali dinyalakan. Kalau dialog UAC ditolak, VPN tidak bisa dinyalakan: tutup lalu buka lagi TunnelKu.</p>
+      </div>
+
+      <div class="card flat mac-only">
         <h3>Izin sistem macOS</h3>
         <dl class="kv" id="privInfo"></dl>
         <div class="actions">
@@ -251,7 +257,8 @@
       <header class="page-head"><div><h2>Tentang TunnelKu</h2></div></header>
       <div class="card flat about">
         <p>TunnelKu menjadikan VPS milikmu sendiri sebagai pintu keluar internet laptop. Semua trafik lewat <b>TCP 443</b>, jadi tetap jalan di jaringan yang memblokir UDP — WireGuard sengaja tidak dipakai.</p>
-        <p class="muted">Jalurnya ditangani helper <code>tunnelku-core</code> (Go): interface <code>utun</code> + TCP/IP stack userspace, tiap koneksi disalurkan lewat SOCKS di VPS yang dibuka SSH di port 443. Karena mengubah default route dan DNS macOS, nyala/mati meminta password admin lewat dialog sistem.</p>
+        <p class="muted win-only">Jalurnya ditangani helper <code>tunnelku-core</code> (Go): adapter <code>Wintun</code> + TCP/IP stack userspace, tiap koneksi disalurkan lewat SOCKS di VPS yang dibuka SSH di port 443.</p>
+        <p class="muted mac-only">Jalurnya ditangani helper <code>tunnelku-core</code> (Go): interface <code>utun</code> + TCP/IP stack userspace, tiap koneksi disalurkan lewat SOCKS di VPS yang dibuka SSH di port 443. Karena mengubah default route dan DNS macOS, nyala/mati meminta password admin lewat dialog sistem.</p>
         <pre class="diagram">Laptop ──utun──▶ tunnelku-core ──SOCKS──▶ ssh :443 ──▶ VPS ──▶ Internet
                      │
                      └── jaringan lokal & domain pengecualian tetap lewat WiFi</pre>
@@ -261,6 +268,7 @@
   </main>
 
   <div id="toast" class="toast hidden"></div>
+  <script src="api-wails.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
