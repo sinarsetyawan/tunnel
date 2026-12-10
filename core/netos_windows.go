@@ -83,6 +83,49 @@ func defaultRoutes() []winDefaultRoute {
 	return out
 }
 
+// conflictingVPNs: interface lain (VPN seperti Cloudflare WARP, FortiClient) yang
+// memasang rute internet lebih spesifik daripada 0.0.0.0/1 + 128.0.0.0/1 milik
+// TunnelKu. Rute yang lebih spesifik selalu menang, jadi trafik ke alamat itu
+// tidak masuk tunnel - dan kalau VPN itu juga menangkap koneksinya sendiri lewat
+// TunnelKu, keduanya saling memutar trafik (log penuh kegagalan, SSH putus).
+func conflictingVPNs() []string {
+	rows, err := winipcfg.GetIPForwardTable2(afInet)
+	if err != nil {
+		return nil
+	}
+	netMu.Lock()
+	own := tunLUID
+	netMu.Unlock()
+	physical := map[winipcfg.LUID]bool{}
+	for _, r := range defaultRoutes() {
+		physical[r.luid] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for i := range rows {
+		r := &rows[i]
+		p := r.DestinationPrefix.Prefix()
+		if p.Bits() < 1 || p.Bits() > 24 || r.InterfaceLUID == own || physical[r.InterfaceLUID] {
+			continue
+		}
+		if !p.Addr().Is4() || isLocalDest(p.Addr()) || p.Addr().IsMulticast() || p.Addr().IsLoopback() {
+			continue
+		}
+		if ifc, err := r.InterfaceLUID.IPInterface(afInet); err != nil || !ifc.Connected {
+			continue
+		}
+		alias := "interface tidak dikenal"
+		if ifr, err := r.InterfaceLUID.Interface(); err == nil {
+			alias = ifr.Alias()
+		}
+		if !seen[alias] {
+			seen[alias] = true
+			out = append(out, alias)
+		}
+	}
+	return out
+}
+
 func defaultRoute() (gateway, iface string, err error) {
 	r := defaultRoutes()
 	if len(r) == 0 {

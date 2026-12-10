@@ -20,6 +20,7 @@ type Logger struct {
 	mu    sync.Mutex
 	lines []string
 	emit  func(line string) // dipasang saat aplikasi start (runtime.EventsEmit)
+	queue chan string       // baris yang menunggu dikirim ke UI (lihat Log)
 }
 
 func (l *Logger) Log(format string, a ...any) {
@@ -35,9 +36,25 @@ func (l *Logger) Log(format string, a ...any) {
 		l.lines = l.lines[len(l.lines)-logKeep:]
 	}
 	emit := l.emit
+	if emit != nil && l.queue == nil {
+		l.queue = make(chan string, 500)
+		go func() {
+			for s := range l.queue {
+				emit(s)
+			}
+		}()
+	}
+	q := l.queue
 	l.mu.Unlock()
-	if emit != nil {
-		emit(line)
+	if q != nil {
+		// Dikirim ke UI dari goroutine sendiri: di Windows EventsEmit menunggu
+		// thread UI WebView2, dan kalau dipanggil langsung di sini pembaca stdout
+		// helper ikut tertahan. Antrean penuh = UI tertinggal; barisnya tetap ada
+		// di Lines() dan history.log, jadi aman dibuang dari tampilan langsung.
+		select {
+		case q <- line:
+		default:
+		}
 	}
 	appendLogFile(now.UTC().Format("2006-01-02T15:04:05.000Z") + "  " + msg)
 }

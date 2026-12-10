@@ -23,6 +23,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -94,6 +95,10 @@ type tunSocksStack struct {
 	dialer *socksDialer
 	emit   Emitter
 
+	warnMu   sync.Mutex // lihat warnLimited
+	warnLast map[string]time.Time
+	warnSkip map[string]int
+
 	// Pengecualian berbasis domain (lihat splittunnel.go). Boleh nol semua:
 	// artinya tidak ada domain yang dikecualikan dan semuanya lewat VPS.
 	bypassDomains  []string
@@ -160,6 +165,39 @@ func (t *tunSocksStack) warn(format string, a ...any) {
 	}
 }
 
+const warnEvery = 5 * time.Second
+
+// warnLimited seperti warn, tapi paling banyak satu baris per warnEvery untuk tiap
+// key; baris yang disembunyikan dihitung dan disebut di baris berikutnya.
+//
+// Saat SSH putus, tiap aplikasi mencoba ulang tanpa henti dan menghasilkan puluhan
+// kegagalan per detik. Tanpa batas ini log membanjiri pipa stdout ke aplikasi; di
+// Windows pipa itu kecil dan WebView2 lambat menelan event, sehingga helper
+// tertahan di emit dan seluruh tunnel ikut macet (hang).
+func (t *tunSocksStack) warnLimited(key, format string, a ...any) {
+	if t.emit == nil {
+		return
+	}
+	now := time.Now()
+	t.warnMu.Lock()
+	if t.warnLast == nil {
+		t.warnLast, t.warnSkip = map[string]time.Time{}, map[string]int{}
+	}
+	if last, ok := t.warnLast[key]; ok && now.Sub(last) < warnEvery {
+		t.warnSkip[key]++
+		t.warnMu.Unlock()
+		return
+	}
+	skipped := t.warnSkip[key]
+	t.warnLast[key], t.warnSkip[key] = now, 0
+	t.warnMu.Unlock()
+	msg := fmt.Sprintf(format, a...)
+	if skipped > 0 {
+		msg += fmt.Sprintf(" (+%d kegagalan serupa disembunyikan)", skipped)
+	}
+	t.emit(Event{Type: "log", Level: "warn", Msg: msg})
+}
+
 // dst mengubah alamat tujuan hasil netstack jadi netip.AddrPort.
 func dstAddrPort(id stack.TransportEndpointID) (netip.AddrPort, bool) {
 	addr, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
@@ -193,13 +231,13 @@ func (t *tunSocksStack) handleTCP(r *tcp.ForwarderRequest) {
 		remote, err = net.DialTimeout("tcp", dst.String(), 5*time.Second)
 		if err != nil {
 			t.failed.Add(1)
-			t.warn("tunsocks: gagal menyambung ke jaringan lokal %s: %v", dst, err)
+			t.warnLimited("dial-local", "tunsocks: gagal menyambung ke jaringan lokal %s: %v", dst, err)
 			r.Complete(true)
 			return
 		}
 	} else if remote, err = t.dialer.DialAddrPort(dst); err != nil {
 		t.failed.Add(1)
-		t.warn("tunsocks: gagal menyambung ke %s lewat VPS: %v", dst, err)
+		t.warnLimited("dial-vps", "tunsocks: gagal menyambung ke %s lewat VPS: %v", dst, err)
 		r.Complete(true) // true = kirim RST
 		return
 	} else {
@@ -263,7 +301,7 @@ func (t *tunSocksStack) serveDNS(conn *gonet.UDPConn, resolver netip.AddrPort) {
 		}
 		resp, err := t.dnsQuery(buf[:n], resolver)
 		if err != nil {
-			t.warn("tunsocks: kueri DNS gagal: %v", err)
+			t.warnLimited("dns", "tunsocks: kueri DNS gagal: %v", err)
 			continue
 		}
 		if _, err := conn.WriteTo(resp, addr); err != nil {
@@ -428,7 +466,7 @@ func (t *tunSocksStack) pumpTUN(ctx context.Context, dev tunDevice, mtu int) {
 			if size <= mtu+4 {
 				copy(out[offset:], view.AsSlice())
 				if _, err := dev.Write([][]byte{out[:offset+size]}, offset); err != nil && ctx.Err() == nil {
-					t.warn("tunsocks: gagal menulis ke utun: %v", err)
+					t.warnLimited("tun-write", "tunsocks: gagal menulis ke utun: %v", err)
 				}
 			}
 			view.Release()
@@ -560,6 +598,12 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 	}
 	emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf(
 		"Jaringan lokal tetap lewat jalur asli (%s): %s", origIface, strings.Join(bypassList, ", "))})
+	if others := conflictingVPNs(); len(others) > 0 {
+		emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf(
+			"PERINGATAN: VPN lain sedang aktif (%s) dan merebut sebagian trafik dari TunnelKu. "+
+				"Matikan VPN itu dulu (mis. Cloudflare WARP / 1.1.1.1), kalau tidak koneksi akan putus-putus.",
+			strings.Join(others, ", "))})
+	}
 	dns := cfg.DNSServers
 	if len(dns) == 0 {
 		dns = []string{"1.1.1.1", "1.0.0.1"}

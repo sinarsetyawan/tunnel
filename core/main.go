@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 )
 
@@ -26,13 +25,8 @@ func main() {
 		return
 	}
 
-	var mu sync.Mutex
-	enc := json.NewEncoder(os.Stdout)
-	emit := func(e Event) {
-		mu.Lock()
-		defer mu.Unlock()
-		enc.Encode(e)
-	}
+	emit, flush := newAsyncEmitter(os.Stdout)
+	defer flush()
 
 	// Membongkar sisa pengaturan jaringan dari sesi yang tidak berhenti rapi
 	// (aplikasi di-force quit). Keadaannya dibaca dari stdin seperti konfigurasi
@@ -51,11 +45,13 @@ func main() {
 	line, err := in.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
 		emit(Event{Type: "fatal", Msg: "konfigurasi tidak diterima di stdin"})
+		flush()
 		os.Exit(2)
 	}
 	var cfg Config
 	if err := json.Unmarshal([]byte(line), &cfg); err != nil {
 		emit(Event{Type: "fatal", Msg: "konfigurasi JSON tidak valid: " + err.Error()})
+		flush()
 		os.Exit(2)
 	}
 
@@ -91,6 +87,7 @@ func main() {
 	}
 	if err := runner(ctx, cfg, emit); err != nil {
 		emit(Event{Type: "fatal", Msg: err.Error()})
+		flush()
 		os.Exit(1)
 	}
 	emit(Event{Type: "stopped"})

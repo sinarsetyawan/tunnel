@@ -61,6 +61,9 @@ type TunSocks struct {
 	iface         string
 	status        map[string]any
 	lastStallKill time.Time
+	// IPv4 VPS, di-resolve sekali saat Start. ssh tersambung ke alamat ini dan
+	// helper memasang rute pengecualian untuk alamat yang SAMA - lihat startSSH.
+	hostIPs []string
 }
 
 func stateFile() string { return filepath.Join(configDir(), "tunsocks.state.json") }
@@ -123,6 +126,11 @@ func (t *TunSocks) Start(cfg *Config, log *Logger, target Target) error {
 		}
 		return fail(errors.New(privHintMissing))
 	}
+	// Gagal di sini belum fatal: ssh me-resolve namanya sendiri, dan startCore
+	// mencoba lagi setelah ssh tersambung (perilaku lama).
+	t.mu.Lock()
+	t.hostIPs = resolveIPv4(target.Host)
+	t.mu.Unlock()
 	if err := t.startSSH(); err != nil {
 		return fail(err)
 	}
@@ -150,15 +158,40 @@ func exitCode(err error) int {
 	return -1
 }
 
+// sshHostArgs: ssh disambungkan ke IP yang sudah di-resolve (HostName), bukan
+// me-resolve nama host sendiri, dengan kunci host tetap dicatat atas nama aslinya
+// (HostKeyAlias, format known_hosts "[host]:port") dan blok Host di ~/.ssh/config
+// tetap cocok karena nama di argumen terakhir tidak berubah.
+//
+// Dua alasan, keduanya paling terasa di Windows:
+//   - Saat sambung ulang, tunnel masih menyala dan DNS sistem menunjuk adapter
+//     TunnelKu (metrik 0) yang lewat SOCKS - padahal SOCKS-nya sedang mati karena
+//     ssh-nya putus. Resolusi nama menunggu timeout dulu sebelum ssh bisa mulai.
+//   - Kalau ssh memilih IP lain daripada yang dikecualikan helper (DNS
+//     round-robin, jawaban berbeda lewat VPS), koneksi ssh masuk ke tunnel yang
+//     dibawanya sendiri dan berputar-putar.
+func sshHostArgs(host string, ips []string) []string {
+	if len(ips) == 0 || reIPv4.MatchString(host) {
+		return nil
+	}
+	alias := host
+	if bypassPort != 22 {
+		alias = fmt.Sprintf("[%s]:%d", host, bypassPort)
+	}
+	return []string{"-o", "HostName=" + ips[0], "-o", "HostKeyAlias=" + alias}
+}
+
 // Lapis 1: SSH -L yang membuka SOCKS lokal.
 func (t *TunSocks) startSSH() error {
 	t.mu.Lock()
 	tg := t.target
+	ips := t.hostIPs
 	t.mu.Unlock()
 	if tg.Host == "" {
 		return errors.New("Alamat VPS belum ada.")
 	}
-	args := []string{
+	args := sshHostArgs(tg.Host, ips)
+	args = append(args,
 		"-p", fmt.Sprint(bypassPort),
 		"-L", fmt.Sprintf("%d:127.0.0.1:%d", socksPort, remoteSocksPort), "-N",
 		"-o", "BatchMode=yes",
@@ -171,7 +204,7 @@ func (t *TunSocks) startSSH() error {
 		// Bawaan ssh menandai paket "lowdelay"; sebagian jaringan kantor memperlakukannya
 		// khusus (antrean kecil), padahal jalur ini mengangkut seluruh trafik laptop.
 		"-o", "IPQoS=throughput",
-	}
+	)
 	if key := expandHome(tg.Key); key != "" {
 		// IdentitiesOnly: jangan coba kunci ssh-agent dulu (MaxAuthTries).
 		args = append(args, "-i", key, "-o", "IdentitiesOnly=yes")
@@ -273,10 +306,22 @@ func resolveIPv4(host string) []string {
 	if reIPv4.MatchString(host) {
 		return []string{host}
 	}
-	// Resolver sistem macOS (sama dengan ssh): aman di hotspot yang DNS-nya IPv6 link-local.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	// Resolver sistem (sama dengan ssh): aman di hotspot yang DNS-nya IPv6 link-local.
+	// Dicoba beberapa kali: kegagalan sesaat sering terjadi tepat setelah pindah
+	// jaringan atau saat VPN lain (mis. Cloudflare WARP) sedang menyambung.
+	var ips []net.IP
+	var err error
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			time.Sleep(time.Second)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ips, err = net.DefaultResolver.LookupIP(ctx, "ip4", host)
+		cancel()
+		if err == nil && len(ips) > 0 {
+			break
+		}
+	}
 	if err != nil {
 		return nil
 	}
@@ -299,8 +344,17 @@ func (t *TunSocks) startCore(cfg *Config) error {
 	}
 	t.mu.Lock()
 	host := t.target.Host
+	excludeIPs := t.hostIPs // harus sama dengan alamat yang dipakai ssh
 	t.mu.Unlock()
-	excludeIPs := resolveIPv4(host)
+	if len(excludeIPs) == 0 {
+		excludeIPs = resolveIPv4(host)
+		t.mu.Lock()
+		t.hostIPs = excludeIPs // sambung ulang ssh berikutnya memakai IP ini
+		t.mu.Unlock()
+	}
+	if len(excludeIPs) == 0 {
+		return fmt.Errorf("Tidak bisa menemukan alamat IP dari %s.", host)
+	}
 	if len(excludeIPs) == 0 {
 		return fmt.Errorf("Tidak bisa menemukan alamat IP dari %s.", host)
 	}

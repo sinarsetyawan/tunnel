@@ -19,6 +19,9 @@ const tunName = "utun"
 
 // defaultRoute membaca gateway & interface default route saat ini, sebelum diubah -
 // supaya trafik ke VPS sendiri bisa dikecualikan dari tunnel (hindari loop).
+// conflictingVPNs: belum diperiksa di macOS (lihat versi Windows).
+func conflictingVPNs() []string { return nil }
+
 func defaultRoute() (gateway, iface string, err error) {
 	out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
 	if err != nil {

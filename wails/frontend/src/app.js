@@ -415,11 +415,25 @@
   });
 
   // ---------- log ----------
-  function appendLog(line) {
+  // Baris log digabung lalu digambar paling sering sekali per frame, dan isi kotak
+  // dibatasi LOG_KEEP baris. Dulu tiap baris menulis ulang seluruh textContent
+  // yang terus membesar; saat banjir log (SSH putus) WebView2 di Windows sampai
+  // hang.
+  const LOG_KEEP = 2000;
+  let logLines = [];
+  let logPending = false;
+  function flushLog() {
+    logPending = false;
+    if (logLines.length > LOG_KEEP) logLines = logLines.slice(-LOG_KEEP);
     const box = $('#logBox');
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-    box.textContent += line + '\n';
+    box.textContent = logLines.join('\n') + (logLines.length ? '\n' : '');
     if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+  function appendLog(line) {
+    logLines.push(line);
+    if (logLines.length > LOG_KEEP * 2) logLines = logLines.slice(-LOG_KEEP); // jendela tersembunyi: rAF tidak jalan
+    if (!logPending) { logPending = true; requestAnimationFrame(flushLog); }
   }
   api.onLog(appendLog);
   $('#copyLogs').addEventListener('click', () => { api.copy($('#logBox').textContent); toast('Log disalin.'); });
@@ -435,7 +449,8 @@
   (async function init() {
     const st = await api.getState();
     config = st.config;
-    $('#logBox').textContent = st.logs.map((l) => l + '\n').join('');
+    logLines = st.logs.slice(-LOG_KEEP);
+    flushLog();
     $('#confPath').textContent = `Pengaturan & kunci disimpan di: ${st.configDir}`;
     fillSettings();
     fillVpnDomains();
