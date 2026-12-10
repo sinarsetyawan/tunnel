@@ -27,8 +27,14 @@ cat %[1]s/users.json 2>/dev/null || echo '{}'
 echo '%[2]s'
 cat %[1]s/ca.pub
 echo '%[2]s'
-journalctl -t sshd -t sshd-session --since "-30 days" --no-pager -o short-unix 2>/dev/null \
-  | grep -F "Accepted publickey for %[3]s " | tail -n 5000 || true
+# Riwayat login: journalctl 30 hari bisa makan puluhan detik di VPS yang ramai
+# percobaan login. Hanya pembacaan pertama yang memindai 30 hari; sesudahnya cuma
+# entri baru sejak posisi terakhir (--cursor-file), dikumpulkan di lastseen.log.
+LS=%[1]s/lastseen.log; CUR=%[1]s/journal.cursor
+if [ -s "$CUR" ]; then SINCE=""; else SINCE="--since=-30days"; fi
+journalctl -t sshd -t sshd-session $SINCE --cursor-file="$CUR" --no-pager -o short-unix 2>/dev/null \
+  | grep -F "Accepted publickey for %[3]s " >> "$LS" || true
+if [ -f "$LS" ]; then tail -n 5000 "$LS" > "$LS.new" && mv "$LS.new" "$LS"; cat "$LS"; fi
 `, d, regSep, AccessUser))
 	if err != nil {
 		return nil, err

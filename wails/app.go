@@ -444,6 +444,12 @@ func (a *App) listUsers() (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return a.usersView(ru)
+}
+
+// usersView menyusun tampilan daftar dari data yang sudah dibaca, supaya sesudah
+// mengubah daftar tidak perlu SSH ke VPS sekali lagi.
+func (a *App) usersView(ru *remoteUsers) (map[string]any, error) {
 	localCa, err := ensureCa()
 	if err != nil {
 		return nil, err
@@ -458,28 +464,28 @@ func (a *App) listUsers() (map[string]any, error) {
 
 // signs=true: operasi yang menandatangani sertifikat; CA lokal harus sama dengan yang
 // dipercaya VPS, kalau tidak sertifikatnya pasti ditolak.
-func (a *App) mutate(signs, kick bool, fn func(*Registry) (string, error)) (string, error) {
+func (a *App) mutate(signs, kick bool, fn func(*Registry) (string, error)) (string, *remoteUsers, error) {
 	ru, err := loadUsers(a.cfg)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if signs {
 		localCa, err := ensureCa()
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if ru.remoteCa != localCa {
-			return "", errors.New("Kunci CA di laptop ini berbeda dengan yang dipercaya VPS. Salin folder ~/.tunnelku/ca dari laptop admin utama, atau jalankan Setup VPS lagi (semua pengguna lalu perlu kode akses baru).")
+			return "", nil, errors.New("Kunci CA di laptop ini berbeda dengan yang dipercaya VPS. Salin folder ~/.tunnelku/ca dari laptop admin utama, atau jalankan Setup VPS lagi (semua pengguna lalu perlu kode akses baru).")
 		}
 	}
 	res, err := fn(ru.reg)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := saveUsers(a.cfg, ru.reg, kick); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return res, nil
+	return res, ru, nil
 }
 
 func (a *App) ListUsers() (any, error) {
@@ -491,27 +497,23 @@ var reEmailSplit = regexp.MustCompile(`[\s,;]+`)
 func (a *App) AddUsers(emails string) (any, error) {
 	return a.adminOp(func() (any, error) {
 		var added []string
-		if _, err := a.mutate(false, false, func(reg *Registry) (string, error) {
+		_, ru, err := a.mutate(false, false, func(reg *Registry) (string, error) {
 			var err error
 			added, err = addEmails(reg, reEmailSplit.Split(emails, -1))
 			return "", err
-		}); err != nil {
+		})
+		if err != nil {
 			return nil, err
 		}
 		if len(added) > 0 {
 			a.log.Log("Email didaftarkan: %s.", strings.Join(added, ", "))
 		}
-		out, err := a.listUsers()
-		if err != nil {
-			return nil, err
-		}
-		out["added"] = added
-		return out, nil
+		return a.withList(ru, map[string]any{"added": added})
 	})
 }
 
-func (a *App) withList(extra map[string]any) (any, error) {
-	out, err := a.listUsers()
+func (a *App) withList(ru *remoteUsers, extra map[string]any) (any, error) {
+	out, err := a.usersView(ru)
 	if err != nil {
 		return nil, err
 	}
@@ -540,19 +542,19 @@ func (a *App) ApproveUser(code string, days any) (any, error) {
 			return nil, err
 		}
 		d := toDays(days)
-		ac, err := a.mutate(true, false, func(reg *Registry) (string, error) { return approve(reg, req, d, a.cfg.VPS.Host) })
+		ac, ru, err := a.mutate(true, false, func(reg *Registry) (string, error) { return approve(reg, req, d, a.cfg.VPS.Host) })
 		if err != nil {
 			return nil, err
 		}
 		a.log.Log("Akses disetujui: %s, %d hari (kunci %s).", req.Email, d, req.Fp)
-		return a.withList(map[string]any{"email": req.Email, "accessCode": ac})
+		return a.withList(ru, map[string]any{"email": req.Email, "accessCode": ac})
 	})
 }
 
 func (a *App) RenewUser(email string, days any) (any, error) {
 	return a.adminOp(func() (any, error) {
 		e, d := normEmail(email), toDays(days)
-		ac, err := a.mutate(true, false, func(reg *Registry) (string, error) {
+		ac, ru, err := a.mutate(true, false, func(reg *Registry) (string, error) {
 			u := reg.Users[e]
 			if u == nil || u.Pub == "" {
 				return "", errors.New("Pengguna ini belum pernah disetujui; minta kode permintaannya.")
@@ -563,27 +565,29 @@ func (a *App) RenewUser(email string, days any) (any, error) {
 			return nil, err
 		}
 		a.log.Log("Akses diperpanjang: %s, %d hari.", email, d)
-		return a.withList(map[string]any{"email": e, "accessCode": ac})
+		return a.withList(ru, map[string]any{"email": e, "accessCode": ac})
 	})
 }
 
 func (a *App) RevokeUser(email string) (any, error) {
 	return a.adminOp(func() (any, error) {
-		if _, err := a.mutate(false, true, func(reg *Registry) (string, error) { return "", revoke(reg, normEmail(email)) }); err != nil {
+		_, ru, err := a.mutate(false, true, func(reg *Registry) (string, error) { return "", revoke(reg, normEmail(email)) })
+		if err != nil {
 			return nil, err
 		}
 		a.log.Log("Akses dicabut: %s. Sesi VPN yang sedang jalan diputus; pengguna lain tersambung ulang otomatis.", email)
-		return a.listUsers()
+		return a.withList(ru, nil)
 	})
 }
 
 func (a *App) RemoveUser(email string) (any, error) {
 	return a.adminOp(func() (any, error) {
-		if _, err := a.mutate(false, true, func(reg *Registry) (string, error) { removeUser(reg, normEmail(email)); return "", nil }); err != nil {
+		_, ru, err := a.mutate(false, true, func(reg *Registry) (string, error) { removeUser(reg, normEmail(email)); return "", nil })
+		if err != nil {
 			return nil, err
 		}
 		a.log.Log("Pengguna dihapus dari daftar: %s.", email)
-		return a.listUsers()
+		return a.withList(ru, nil)
 	})
 }
 
@@ -602,7 +606,7 @@ func (a *App) ApproveSelf(days any) (any, error) {
 		if !slices.Contains(validDays, d) {
 			return nil, errors.New("Masa berlaku tidak valid.")
 		}
-		ac, err := a.mutate(true, false, func(reg *Registry) (string, error) {
+		ac, _, err := a.mutate(true, false, func(reg *Registry) (string, error) {
 			if _, err := addEmails(reg, []string{req.Email}); err != nil {
 				return "", err
 			}
