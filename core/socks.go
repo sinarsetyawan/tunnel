@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 )
 
@@ -43,7 +44,9 @@ type socksDialer struct {
 
 	// Kolam koneksi "hangat" (lihat startPool). nil = tanpa kolam.
 	pool chan warmConn
-	kick chan struct{}
+	// Satu token = satu tempat kosong di kolam. Pengisi mengambil token sebelum
+	// salam, jadi isi kolam + salam yang sedang berjalan tidak pernah melebihi cap.
+	slots chan struct{}
 }
 
 // Koneksi ke proxy yang salam SOCKS-nya sudah selesai, tinggal CONNECT.
@@ -57,6 +60,10 @@ const (
 	// tersambung ulang sehingga kanal lamanya mati.
 	warmMaxAge       = 45 * time.Second
 	warmMaxRetryWait = 10 * time.Second
+	// Pengisi kolam yang bekerja bersamaan. Satu pengisi butuh dua RTT ke VPS per
+	// koneksi; setelah halaman web membuka puluhan koneksi sekaligus, kolam harus
+	// cepat penuh lagi untuk gelombang berikutnya.
+	warmFillers = 4
 )
 
 // Kenapa kolam: tiap koneksi baru lewat `ssh -L` + microsocks butuh tiga kali
@@ -72,56 +79,74 @@ func (d *socksDialer) startPool(ctx context.Context, size int) {
 		return
 	}
 	d.pool = make(chan warmConn, size)
-	d.kick = make(chan struct{}, 1)
+	d.slots = make(chan struct{}, size)
+	for i := 0; i < size; i++ {
+		d.slots <- struct{}{}
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < min(size, warmFillers); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.fill(ctx)
+		}()
+	}
 	go func() {
-		wait := time.Second
 		tick := time.NewTicker(5 * time.Second)
 		defer tick.Stop()
-		defer func() {
-			for {
-				select {
-				case w := <-d.pool:
-					w.c.Close()
-				default:
-					return
-				}
-			}
-		}()
 		for {
-			for len(d.pool) < cap(d.pool) && ctx.Err() == nil {
-				c, err := d.greet()
-				if err != nil {
-					// Jalur sedang bermasalah: jangan memburu proxy terus-menerus.
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(wait):
-					}
-					if wait *= 2; wait > warmMaxRetryWait {
-						wait = warmMaxRetryWait
-					}
-					continue
-				}
-				wait = time.Second
-				d.pool <- warmConn{c, time.Now()}
-			}
 			select {
-			case <-ctx.Done():
-				return
-			case <-d.kick:
 			case <-tick.C:
 				d.evictStale()
+			case <-ctx.Done():
+				wg.Wait() // pengisi tidak lagi menaruh koneksi baru
+				for {
+					select {
+					case w := <-d.pool:
+						w.c.Close()
+					default:
+						return
+					}
+				}
 			}
 		}
 	}()
 }
 
-func (d *socksDialer) refill() {
-	if d.kick != nil {
+// fill: satu pengisi kolam. Menunggu tempat kosong, lalu menyiapkan satu koneksi.
+func (d *socksDialer) fill(ctx context.Context) {
+	wait := time.Second
+	for {
 		select {
-		case d.kick <- struct{}{}:
-		default:
+		case <-ctx.Done():
+			return
+		case <-d.slots:
 		}
+		c, err := d.greet()
+		if err != nil {
+			d.freeSlot()
+			// Jalur sedang bermasalah: jangan memburu proxy terus-menerus.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			if wait *= 2; wait > warmMaxRetryWait {
+				wait = warmMaxRetryWait
+			}
+			continue
+		}
+		wait = time.Second
+		d.pool <- warmConn{c, time.Now()} // tidak pernah tertahan: tempatnya sudah dipesan
+	}
+}
+
+// freeSlot: satu koneksi keluar dari kolam (dipakai atau dibuang), pengisi boleh
+// menyiapkan penggantinya.
+func (d *socksDialer) freeSlot() {
+	select {
+	case d.slots <- struct{}{}:
+	default: // kolam tanpa pengisi (tes)
 	}
 }
 
@@ -132,6 +157,7 @@ func (d *socksDialer) evictStale() {
 		case w := <-d.pool:
 			if time.Since(w.at) > warmMaxAge || !alive(w.c) {
 				w.c.Close()
+				d.freeSlot()
 			} else {
 				d.pool <- w
 			}
@@ -146,10 +172,10 @@ func (d *socksDialer) takeWarm() net.Conn {
 	if d.pool == nil {
 		return nil
 	}
-	defer d.refill()
 	for {
 		select {
 		case w := <-d.pool:
+			d.freeSlot()
 			if time.Since(w.at) <= warmMaxAge && alive(w.c) {
 				return w.c
 			}

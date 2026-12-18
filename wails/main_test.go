@@ -11,12 +11,15 @@ import (
 const testCA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx"
 
 func TestProvisionScriptMatchesReference(t *testing.T) {
-	for _, c := range []struct{ ca, file string }{{testCA, "testdata/provision_ca.sh"}, {"", "testdata/provision_noca.sh"}} {
+	for _, c := range []struct{ ca, host, file string }{
+		{testCA, "vpn.example.com", "testdata/provision_ca.sh"},
+		{"", "203.0.113.10", "testdata/provision_noca.sh"},
+	} {
 		want, err := os.ReadFile(c.file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := buildProvisionScript(c.ca)
+		got, err := buildProvisionScript(c.ca, c.host)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -24,8 +27,11 @@ func TestProvisionScriptMatchesReference(t *testing.T) {
 			t.Errorf("%s: skrip berbeda dari acuan", c.file)
 		}
 	}
-	if _, err := buildProvisionScript("ssh-rsa x'; rm -rf /"); err == nil {
+	if _, err := buildProvisionScript("ssh-rsa x'; rm -rf /", ""); err == nil {
 		t.Error("CA tidak valid harus ditolak")
+	}
+	if _, err := buildProvisionScript("", "vpn.example.com'; rm -rf /"); err == nil {
+		t.Error("alamat VPS tidak valid harus ditolak")
 	}
 }
 
@@ -159,5 +165,27 @@ func TestEmptyLogsIsArray(t *testing.T) {
 	b, _ := json.Marshal((&Logger{}).Lines())
 	if string(b) != "[]" {
 		t.Fatal(string(b))
+	}
+}
+
+func TestBypassDomainsPatch(t *testing.T) {
+	c := &Config{}
+	err := c.applyPatch(map[string]any{"browsingVpn": map[string]any{"bypassDomains": []any{
+		"https://IB.Kantor.co.id:8443/login?x=1", "*.kantor.co.id", "kantor.co.id", "", "  mail.example.com.  ",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ib.kantor.co.id", "kantor.co.id", "mail.example.com"}
+	if strings.Join(c.BrowsingVPN.BypassDomains, ",") != strings.Join(want, ",") {
+		t.Fatalf("dapat %v, mau %v", c.BrowsingVPN.BypassDomains, want)
+	}
+	c.BrowsingVPN.BypassDomains = []string{"lama.example.com"}
+	err = c.applyPatch(map[string]any{"browsingVpn": map[string]any{"bypassDomains": []any{"intranet", "baik.example.com"}}})
+	if err == nil || !strings.Contains(err.Error(), "intranet") {
+		t.Fatalf("baris tidak valid harus ditolak, dapat err=%v", err)
+	}
+	if strings.Join(c.BrowsingVPN.BypassDomains, ",") != "lama.example.com" {
+		t.Fatalf("daftar lama tidak boleh berubah saat ditolak: %v", c.BrowsingVPN.BypassDomains)
 	}
 }

@@ -27,7 +27,7 @@ func main() {
 		log.Fatal(err)
 	}
 	err = wails.Run(&options.App{
-		Title:            "TunnelKu",
+		Title:            "MBG",
 		Width:            1000,
 		Height:           720,
 		MinWidth:         860,
@@ -47,7 +47,7 @@ func main() {
 		},
 		Mac: &mac.Options{
 			TitleBar: mac.TitleBarHiddenInset(),
-			About:    &mac.AboutInfo{Title: "TunnelKu", Message: "VPN lewat VPS sendiri."},
+			About:    &mac.AboutInfo{Title: "MBG", Message: "VPN lewat VPS sendiri."},
 		},
 	})
 	if err != nil {

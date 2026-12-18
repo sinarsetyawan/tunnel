@@ -68,7 +68,7 @@ func sameFile(path string, want []byte) bool {
 }
 
 func privStatus() PrivStatus {
-	st := PrivStatus{HelperFound: len(helperBin) > 0 && len(wintunDLL) > 0, Helper: helperPath, Sudoers: "UAC (TunnelKu berjalan sebagai administrator)"}
+	st := PrivStatus{HelperFound: len(helperBin) > 0 && len(wintunDLL) > 0, Helper: helperPath, Sudoers: "UAC (MBG berjalan sebagai administrator)"}
 	if u, err := user.Current(); err == nil {
 		st.User = u.Username
 	}
@@ -131,7 +131,7 @@ func privUninstall(log *Logger) (PrivStatus, error) {
 }
 
 func privManualCommand() (string, error) {
-	return "", errors.New("Di Windows tidak perlu perintah manual: cukup jalankan TunnelKu sebagai administrator.")
+	return "", errors.New("Di Windows tidak perlu perintah manual: cukup jalankan MBG sebagai administrator.")
 }
 
 func spawnHelper(args ...string) *exec.Cmd {

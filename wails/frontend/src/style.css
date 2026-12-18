@@ -111,6 +111,12 @@ select:focus, input:focus { outline: 2px solid var(--accent); outline-offset: -1
 
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #111; color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.25); z-index: 10; max-width: 70vw; white-space: pre-line; }
 .toast.bad { background: var(--bad); }
+/* Dialog konfirmasi: window.confirm() tidak didukung WebView Wails di macOS (selalu false). */
+.ask-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: center; justify-content: center; z-index: 20; }
+.ask-card { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px 22px; width: min(440px, 86vw); box-shadow: 0 12px 40px rgba(0,0,0,.3); }
+.ask-card p { margin: 0 0 18px; white-space: pre-line; line-height: 1.5; }
+.ask-acts { display: flex; justify-content: flex-end; gap: 8px; }
+.btn.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
 
 @media (max-width: 1000px) { .cards, .cards.two { grid-template-columns: 1fr; } }
 

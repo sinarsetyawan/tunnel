@@ -181,7 +181,9 @@ func (a *App) SaveConfig(patch map[string]any) (any, error) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		next := *a.cfg // akun tidak bisa diubah dari sini (lewat Login / Logout)
-		next.applyPatch(patch)
+		if err := next.applyPatch(patch); err != nil {
+			return nil, err
+		}
 		if err := next.validate(); err != nil {
 			return nil, err
 		}

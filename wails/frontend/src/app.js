@@ -1,4 +1,4 @@
-// TunnelKu: tampilan
+// MBG: tampilan
 (() => {
   const api = window.api || createMockApi();   // mock = pratinjau di browser biasa
   const $ = (s) => document.querySelector(s);
@@ -18,6 +18,27 @@
     t.className = 'toast' + (bad ? ' bad' : '');
     clearTimeout(toast.timer);
     toast.timer = setTimeout(() => t.classList.add('hidden'), bad ? 6000 : 2600);
+  }
+  // Pengganti window.confirm(): di WebView Wails macOS confirm() selalu false tanpa
+  // dialog, jadi tombol yang butuh konfirmasi diam-diam tidak jalan.
+  function ask(msg, yesLabel = 'Lanjutkan', danger = false) {
+    return new Promise((resolve) => {
+      const box = $('#askBox'), yes = $('#askYes'), no = $('#askNo');
+      $('#askMsg').textContent = msg;
+      yes.textContent = yesLabel;
+      yes.className = 'btn ' + (danger ? 'danger' : 'primary');
+      const done = (v) => {
+        box.classList.add('hidden');
+        yes.onclick = no.onclick = box.onclick = document.onkeydown = null;
+        resolve(v);
+      };
+      yes.onclick = () => done(true);
+      no.onclick = () => done(false);
+      box.onclick = (e) => { if (e.target === box) done(false); };
+      document.onkeydown = (e) => { if (e.key === 'Escape') done(false); };
+      box.classList.remove('hidden');
+      no.focus();
+    });
   }
   async function withBusy(btn, fn) {
     const old = btn.textContent;
@@ -86,7 +107,7 @@
       missing.push(`akses berakhir ${account.cert.daysLeft} hari lagi, minta perpanjangan ke admin`); goto = 'account';
     }
     if (status && !status.coreFound) missing.push('build helper: core/build.sh lalu build ulang aplikasi');
-    if (privStatus && !privStatus.ready) missing.push(/^UAC/.test(privStatus.sudoers || '') ? 'tutup lalu buka lagi TunnelKu dan pilih Yes di dialog Windows (hak administrator)' : 'pasang izin sistem macOS (sekali saja) di Pengaturan');
+    if (privStatus && !privStatus.ready) missing.push(/^UAC/.test(privStatus.sudoers || '') ? 'tutup lalu buka lagi MBG dan pilih Yes di dialog Windows (hak administrator)' : 'pasang izin sistem macOS (sekali saja) di Pengaturan');
     $('#setupBanner').classList.toggle('hidden', !missing.length);
     $('#setupText').textContent = missing.length ? `Langkah berikutnya: ${missing.join(', ')}.` : '';
     const gotoBtn = $('#setupBanner [data-goto]');
@@ -299,8 +320,8 @@
     renderAccount();
     toast('Sudah keluar. Masuk lagi dengan email yang sama kapan saja.');
   }));
-  $('#forgetBtn').addEventListener('click', (e) => {
-    if (!confirm(`Hapus akun ${account.email} dari laptop ini? Kunci dan kode aksesnya dihapus; untuk memakai VPN lagi perlu persetujuan admin.`)) return;
+  $('#forgetBtn').addEventListener('click', async (e) => {
+    if (!(await ask(`Hapus akun ${account.email} dari laptop ini? Kunci dan kode aksesnya dihapus; untuk memakai VPN lagi perlu persetujuan admin.`, 'Hapus akun', true))) return;
     withBusy(e.target, async () => { account = await api.logout(true); renderAccount(); toast('Akun dihapus dari laptop ini.'); });
   });
   // Kolom "Ulangi password" hanya untuk email yang belum punya password di laptop ini.
@@ -317,10 +338,10 @@
     clearTimeout(updateConfirmRow.t);
     updateConfirmRow.t = setTimeout(updateConfirmRow, 300);
   });
-  $('#forgotBtn').addEventListener('click', (e) => {
+  $('#forgotBtn').addEventListener('click', async (e) => {
     const email = $('#loginForm').elements.email.value.trim();
     if (!email) { toast('Isi email dulu, lalu klik Lupa password.', true); return; }
-    if (!confirm(`Lupa password untuk ${email}?\n\nPassword, kunci, dan kode akses email ini di laptop ini akan dihapus. Setelah itu masuk lagi dengan password baru, lalu kirim kode permintaan baru ke admin untuk disetujui ulang.`)) return;
+    if (!(await ask(`Lupa password untuk ${email}?\n\nPassword, kunci, dan kode akses email ini di laptop ini akan dihapus. Setelah itu masuk lagi dengan password baru, lalu kirim kode permintaan baru ke admin untuk disetujui ulang.`, 'Hapus dan atur ulang', true))) return;
     withBusy(e.target, async () => {
       account = await api.forgotPassword(email);
       renderAccount();
@@ -398,14 +419,14 @@
     await refreshAccount();
   }));
   $('#copyIssued').addEventListener('click', () => { api.copy($('#issuedCode').value); toast('Kode akses disalin. Kirim ke pengguna.'); });
-  $('#usersBody').addEventListener('click', (e) => {
+  $('#usersBody').addEventListener('click', async (e) => {
     const b = e.target.closest('button[data-act]');
     if (!b) return;
     const { act, email } = b.dataset;
     const days = Number($('#approveDays').value);
-    if (act === 'revoke' && !confirm(`Cabut akses ${email}? Sesi VPN-nya langsung diputus.`)) return;
-    if (act === 'remove' && !confirm(`Hapus ${email} dari daftar? Aksesnya ikut dicabut.`)) return;
-    if (act === 'renew' && !confirm(`Perpanjang akses ${email} ${days} hari dari sekarang?`)) return;
+    if (act === 'revoke' && !(await ask(`Cabut akses ${email}? Sesi VPN-nya langsung diputus.`, 'Cabut', true))) return;
+    if (act === 'remove' && !(await ask(`Hapus ${email} dari daftar? Aksesnya ikut dicabut.`, 'Hapus', true))) return;
+    if (act === 'renew' && !(await ask(`Perpanjang akses ${email} ${days} hari dari sekarang?`, 'Perpanjang'))) return;
     withBusy(b, async () => {
       if (act === 'renew') { const res = await api.renewUser(email, days); renderUsers(res); showIssued(res); }
       if (act === 'revoke') { renderUsers(await api.revokeUser(email)); toast(`Akses ${email} dicabut.`); }

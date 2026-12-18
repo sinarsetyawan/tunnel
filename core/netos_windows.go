@@ -268,6 +268,10 @@ func stopPid(pid int) {
 // yang tidak berbahaya (tetap lewat jalur asli) dan hilang saat restart.
 func cleanupLeftovers(st CleanupState) {}
 
+// resolversAfterMove: DNS milik adapter fisik tidak ditimpa tunnel (DNS tunnel
+// dipasang di adapter Wintun), jadi cukup dibaca ulang.
+func resolversAfterMove(iface string) []netip.Addr { return systemResolvers() }
+
 // systemResolvers: resolver DNS interface fisik, interface default route lebih dulu.
 func systemResolvers() []netip.Addr {
 	aas, err := winipcfg.GetAdaptersAddresses(afInet, winipcfg.GAAFlagDefault)

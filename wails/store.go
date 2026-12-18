@@ -185,7 +185,7 @@ func (c *Config) validate() error {
 // applyPatch: menerapkan perubahan dari tampilan (config:save). Tampilan mengirim
 // sebagian saja, mis. {vps:{host,...}} atau {browsingVpn:{bypassDomains:[...]}};
 // angka bisa datang sebagai teks dari form.
-func (c *Config) applyPatch(patch map[string]any) {
+func (c *Config) applyPatch(patch map[string]any) error {
 	if v, ok := patch["vps"].(map[string]any); ok {
 		if s, ok := v["host"]; ok {
 			c.VPS.Host = strings.TrimSpace(fmt.Sprint(s))
@@ -204,16 +204,28 @@ func (c *Config) applyPatch(patch map[string]any) {
 	if v, ok := patch["browsingVpn"].(map[string]any); ok {
 		if list, ok := v["bypassDomains"].([]any); ok {
 			// "*.contoh.com" dan "contoh.com" sama: keduanya mencakup seluruh subdomain.
+			// Baris yang tetap tidak valid ditolak (bukan dibuang diam-diam), supaya
+			// isian di tampilan tidak hilang begitu saja.
 			seen := map[string]bool{}
 			out := []string{}
+			var bad []string
 			for _, x := range list {
-				d := strings.ToLower(strings.TrimSpace(fmt.Sprint(x)))
-				d = strings.TrimPrefix(d, "*.")
-				d = strings.Trim(d, ".")
-				if d != "" && validDomain(d) && !seen[d] {
+				raw := strings.TrimSpace(fmt.Sprint(x))
+				if raw == "" {
+					continue
+				}
+				d := normalizeDomain(raw)
+				if !validDomain(d) {
+					bad = append(bad, raw)
+					continue
+				}
+				if !seen[d] {
 					seen[d] = true
 					out = append(out, d)
 				}
+			}
+			if len(bad) > 0 {
+				return fmt.Errorf("Bukan nama domain: %s. Tulis nama domainnya saja, mis. kantor.example.co.id (tanpa http://, port, atau path).", strings.Join(bad, ", "))
 			}
 			c.BrowsingVPN.BypassDomains = out
 		}
@@ -234,4 +246,24 @@ func (c *Config) applyPatch(patch map[string]any) {
 			c.BrowsingVPN.BypassCidrs = out
 		}
 	}
+	return nil
+}
+
+// normalizeDomain: "https://IB.Kantor.co.id:8443/login?x=1" -> "ib.kantor.co.id".
+func normalizeDomain(s string) string {
+	d := strings.ToLower(strings.TrimSpace(s))
+	if i := strings.Index(d, "://"); i >= 0 {
+		d = d[i+3:]
+	}
+	if i := strings.IndexAny(d, "/?#"); i >= 0 {
+		d = d[:i]
+	}
+	if i := strings.LastIndex(d, "@"); i >= 0 {
+		d = d[i+1:]
+	}
+	if i := strings.LastIndex(d, ":"); i >= 0 {
+		d = d[:i]
+	}
+	d = strings.TrimPrefix(d, "*.")
+	return strings.Trim(d, ".")
 }

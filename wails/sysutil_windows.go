@@ -34,5 +34,5 @@ func killStray() {
 	_ = newCmd("powershell", "-NoProfile", "-NonInteractive", "-Command", ps).Run()
 }
 
-const privHintMissing = "TunnelKu harus dijalankan sebagai administrator untuk menyalakan VPN. Tutup aplikasi, lalu buka lagi dan pilih Yes di dialog Windows."
+const privHintMissing = "MBG harus dijalankan sebagai administrator untuk menyalakan VPN. Tutup aplikasi, lalu buka lagi dan pilih Yes di dialog Windows."
 const privHintOutdated = privHintMissing

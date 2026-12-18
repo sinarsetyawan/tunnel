@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:" />
-  <title>TunnelKu</title>
+  <title>MBG</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -11,7 +11,7 @@
     <div class="drag"></div>
     <div class="brand">
       <img class="logo" src="logo.png" alt="">
-      <span>TunnelKu</span>
+      <span>MBG</span>
     </div>
     <nav>
       <button class="nav active" data-page="home"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Beranda</button>
@@ -75,7 +75,7 @@
         <h3>Cara kerja</h3>
         <p>SSH ke VPS lewat <b>TCP 443</b> (menyamar seperti trafik HTTPS biasa) membuka SOCKS lokal. Helper <code>tunnelku-core</code> membuat interface <code>utun</code>, mengarahkan seluruh trafik laptop ke situ, lalu menyalurkan tiap koneksi lewat SOCKS tadi.</p>
         <p>Karena ditangkap di level interface, <b>semua aplikasi ikut</b> — bukan cuma yang mengikuti pengaturan proxy sistem. Jaringan lokal (IP privat, printer, NAS) dan domain yang dikecualikan tetap lewat jalur asli.</p>
-        <p class="hint win-only">Butuh hak administrator karena membuat adapter jaringan virtual (Wintun) dan mengubah rute &amp; DNS Windows: TunnelKu meminta izin lewat dialog Windows (UAC) setiap kali dibuka. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet.</p>
+        <p class="hint win-only">Butuh hak administrator karena membuat adapter jaringan virtual (Wintun) dan mengubah rute &amp; DNS Windows: MBG meminta izin lewat dialog Windows (UAC) setiap kali dibuka. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet.</p>
         <p class="hint mac-only">Butuh hak admin karena mengubah default route dan DNS macOS — tapi cuma sekali, lewat <b>Pengaturan → Izin sistem macOS</b>. Setelah itu nyala/mati tidak minta password lagi. Kalau jalur putus di tengah jalan, otomatis dicoba sambung ulang; kalau tetap gagal, routing dikembalikan normal supaya internet tidak macet. QUIC/HTTP3 tidak dilewatkan — browser otomatis mundur ke TCP biasa.</p>
       </div>
 
@@ -119,7 +119,7 @@
 
       <div class="card flat win-only">
         <h3>Hak administrator Windows</h3>
-        <p class="hint">TunnelKu meminta hak administrator lewat dialog Windows (UAC) setiap kali dibuka. Helper <code>tunnelku-core.exe</code> dan driver <code>wintun.dll</code> dipasang otomatis ke <code>C:\Program Files\TunnelKu</code> saat VPN pertama kali dinyalakan. Kalau dialog UAC ditolak, VPN tidak bisa dinyalakan: tutup lalu buka lagi TunnelKu.</p>
+        <p class="hint">MBG meminta hak administrator lewat dialog Windows (UAC) setiap kali dibuka. Helper <code>tunnelku-core.exe</code> dan driver <code>wintun.dll</code> dipasang otomatis ke <code>C:\Program Files\TunnelKu</code> saat VPN pertama kali dinyalakan. Kalau dialog UAC ditolak, VPN tidak bisa dinyalakan: tutup lalu buka lagi MBG.</p>
       </div>
 
       <div class="card flat mac-only">
@@ -130,7 +130,7 @@
           <button class="btn ghost hidden" id="removePriv">Copot</button>
           <button class="btn primary" id="installPriv">Pasang (sekali saja)</button>
         </div>
-        <p class="hint">Membuat interface <code>utun</code> dan mengubah default route macOS wajib sebagai root. Sekali dipasang, TunnelKu menyalin helper ke <code>/Library/PrivilegedHelperTools</code> (milik root) dan menambah satu aturan <code>sudo</code> khusus untuk helper itu — setelah itu nyala/mati tidak minta password lagi.</p>
+        <p class="hint">Membuat interface <code>utun</code> dan mengubah default route macOS wajib sebagai root. Sekali dipasang, MBG menyalin helper ke <code>/Library/PrivilegedHelperTools</code> (milik root) dan menambah satu aturan <code>sudo</code> khusus untuk helper itu — setelah itu nyala/mati tidak minta password lagi.</p>
         <p class="hint">Konsekuensinya: program lain yang berjalan sebagai pengguna ini bisa menjalankan helper tersebut sebagai root tanpa password. Aturannya dibatasi ke satu berkas milik root, dan bisa dicopot kapan saja lewat tombol di atas. Kalau dialog sistem terasa menakutkan, pakai <b>Salin perintah Terminal</b> lalu tempel di Terminal.</p>
       </div>
 
@@ -152,7 +152,7 @@
           </div>
         </form>
         <p class="hint">Pertama kali masuk di laptop ini, Anda menetapkan password sendiri (minimal 8 karakter). Admin memakai password yang sudah diatur di aplikasi.</p>
-        <p class="hint">TunnelKu membuat kunci khusus untuk laptop ini atas nama email tersebut. Kunci privatnya tidak pernah keluar dari laptop.</p>
+        <p class="hint">MBG membuat kunci khusus untuk laptop ini atas nama email tersebut. Kunci privatnya tidak pernah keluar dari laptop.</p>
       </div>
 
       <div id="accountView" class="hidden">
@@ -172,7 +172,7 @@
             <label>Password admin<input name="password" type="password" required autocomplete="current-password" /></label>
             <div class="actions"><button class="btn primary" type="submit">Buka</button></div>
           </form>
-          <p class="hint">Fitur admin (Pengguna, Setup VPS) terkunci setiap kali TunnelKu dibuka ulang. VPN tetap bisa dipakai tanpa membukanya.</p>
+          <p class="hint">Fitur admin (Pengguna, Setup VPS) terkunci setiap kali MBG dibuka ulang. VPN tetap bisa dipakai tanpa membukanya.</p>
         </div>
 
         <div class="card flat hidden" id="selfApproveCard">
@@ -254,9 +254,9 @@
 
     <!-- TENTANG -->
     <section class="page" id="page-about">
-      <header class="page-head"><div><h2>Tentang TunnelKu</h2></div></header>
+      <header class="page-head"><div><h2>Tentang MBG</h2></div></header>
       <div class="card flat about">
-        <p>TunnelKu menjadikan VPS milikmu sendiri sebagai pintu keluar internet laptop. Semua trafik lewat <b>TCP 443</b>, jadi tetap jalan di jaringan yang memblokir UDP — WireGuard sengaja tidak dipakai.</p>
+        <p>MBG menjadikan VPS milikmu sendiri sebagai pintu keluar internet laptop. Semua trafik lewat <b>TCP 443</b>, jadi tetap jalan di jaringan yang memblokir UDP — WireGuard sengaja tidak dipakai.</p>
         <p class="muted win-only">Jalurnya ditangani helper <code>tunnelku-core</code> (Go): adapter <code>Wintun</code> + TCP/IP stack userspace, tiap koneksi disalurkan lewat SOCKS di VPS yang dibuka SSH di port 443.</p>
         <p class="muted mac-only">Jalurnya ditangani helper <code>tunnelku-core</code> (Go): interface <code>utun</code> + TCP/IP stack userspace, tiap koneksi disalurkan lewat SOCKS di VPS yang dibuka SSH di port 443. Karena mengubah default route dan DNS macOS, nyala/mati meminta password admin lewat dialog sistem.</p>
         <pre class="diagram">Laptop ──utun──▶ tunnelku-core ──SOCKS──▶ ssh :443 ──▶ VPS ──▶ Internet
@@ -268,6 +268,15 @@
   </main>
 
   <div id="toast" class="toast hidden"></div>
+  <div id="askBox" class="ask-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="askMsg">
+    <div class="ask-card">
+      <p id="askMsg"></p>
+      <div class="ask-acts">
+        <button class="btn" id="askNo">Batal</button>
+        <button class="btn primary" id="askYes">Lanjutkan</button>
+      </div>
+    </div>
+  </div>
   <script src="api-wails.js"></script>
   <script src="app.js"></script>
 </body>

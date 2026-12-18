@@ -55,9 +55,30 @@ Kalau saat `ssh-keygen` kamu mengisi passphrase, simpan sekali ke Keychain supay
 
 ### DNS (opsional)
 
-Alamat VPS boleh berupa IP atau nama domain. Kalau pakai domain, buat A record ke IP VPS dengan Proxy status **DNS only (awan abu-abu)**.
+Alamat VPS boleh berupa IP atau nama domain. Kalau pakai domain, buat A record ke IP VPS.
 
-Proxy Cloudflare (awan oranye) **tidak bisa** dipakai. Cloudflare hanya meneruskan HTTP/HTTPS, sedangkan TunnelKu mengirim SSH mentah di port 443.
+### Lewat Cloudflare (awan oranye, opsional)
+
+Proxy Cloudflare hanya meneruskan HTTP/HTTPS, bukan SSH mentah. Kalau nama VPS di-proxy Cloudflare, TunnelKu otomatis membungkus SSH dalam WebSocket:
+
+```
+Laptop ── wss://NAMA_VPS/tunnelku-ws ──▶ Cloudflare ──▶ VPS:443 sslh ──▶ Nginx 127.0.0.1:8443 ──▶ websockify ──▶ sshd
+```
+
+Bagi firewall kantor, ini terlihat seperti browsing HTTPS biasa ke Cloudflare, jadi lebih jarang di-reset daripada SSH mentah. TunnelKu memilih jalurnya sendiri dari IP nama VPS: IP Cloudflare berarti WebSocket, IP lain berarti SSH langsung. Kode akses pengguna tidak perlu diganti.
+
+Urutannya penting:
+
+1. Selama nama VPS masih **DNS only (awan abu-abu)**, jalankan **Setup VPS otomatis**. Setup memasang websockify dan situs Nginx untuk nama VPS. Tunggu sampai log menampilkan `Jalur lewat Cloudflare siap: wss://NAMA_VPS/tunnelku-ws`.
+2. Baru setelah itu nyalakan **Proxied (awan oranye)** di Cloudflare.
+3. Di Cloudflare → **SSL/TLS**, pakai mode **Full (strict)** kalau VPS memegang Cloudflare Origin Certificate yang mencakup nama VPS (setup otomatis memakainya kalau ada di situs Nginx lain). Kalau log setup menulis `memakai self-signed`, pakai mode **Full**.
+4. Di Cloudflare → **Network**, pastikan **WebSockets** menyala (bawaannya menyala).
+
+Catatan:
+
+- Setup VPS berikutnya juga lewat WebSocket. Kalau jalur ini rusak, matikan dulu awan oranye, lalu jalankan Setup VPS lagi.
+- Koneksi ke IP Cloudflare yang dipakai nama VPS tidak lewat tunnel (rute pengecualian), termasuk situs lain yang kebetulan memakai IP Cloudflare yang sama.
+- Cek dari VPS: `systemctl is-active tunnelku-ws` dan `curl -sk -o /dev/null -w '%{http_code}\n' --resolve NAMA_VPS:8443:127.0.0.1 https://NAMA_VPS:8443/tunnelku-ws` (jawaban dari websockify, bukan `404` atau `502`. `404` berarti situs Nginx untuk nama itu belum ada, `502` berarti websockify mati).
 
 ## Cara cepat: Setup VPS otomatis dari TunnelKu
 
@@ -72,6 +93,7 @@ Setup otomatis aman dijalankan berulang kali. Yang diubah di VPS:
 - `/etc/systemd/system/microsocks.service`
 - `/etc/default/sslh`
 - aturan ufw `443/tcp` (kalau ufw aktif)
+- `/etc/sysctl.d/99-tunnelku-bbr.conf` dan `/etc/modules-load.d/tunnelku-bbr.conf` (TCP BBR, lihat Performa)
 
 ### Akses per pengguna (sertifikat SSH)
 
@@ -323,7 +345,17 @@ Yang paling berpengaruh ke kecepatan:
 - **Kualitas jaringan laptop.** Packet loss di WiFi atau hotspot langsung terasa sebagai lambat.
 - **Bandwidth VPS.** Paket VPS murah sering dibatasi 100 Mbps atau kurang.
 
+- **Algoritma TCP di VPS.** Setup otomatis mengaktifkan **BBR**. Semua trafik pengguna lewat satu koneksi SSH, dan cubic (bawaan Linux) memangkas kecepatan setiap ada paket hilang. BBR tetap mengirim sesuai kapasitas jalur, jadi jauh lebih lancar di jaringan yang tidak stabil. Cek dengan `sysctl net.ipv4.tcp_congestion_control` (harus `bbr`). Untuk mengaktifkan manual:
+
+  ```bash
+  modprobe tcp_bbr && echo tcp_bbr > /etc/modules-load.d/tunnelku-bbr.conf
+  printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' > /etc/sysctl.d/99-tunnelku-bbr.conf
+  sysctl -p /etc/sysctl.d/99-tunnelku-bbr.conf
+  ```
+
 Komponen yang terpasang di VPS hampir tidak memakai CPU atau RAM, jadi bukan penentu kecepatan.
+
+Koneksi yang sedang berjalan tetap putus setiap kali SSH ke VPS di-reset jaringan (di log: `Koneksi SSH ke VPS terputus (kode 255)`). TunnelKu langsung menyambung ulang tanpa jeda, biasanya pulih dalam beberapa detik.
 
 ## Pengamanan VPS
 
@@ -357,7 +389,8 @@ systemctl restart sslh microsocks   # hanya jika paketnya ikut ter-update
 | `Berkas /etc/tunnelku/users.json di VPS rusak` | Salinan `users.json` terpotong atau salah berkas | Salin ulang dari cadangan. Cek dengan `python3 -m json.tool /etc/tunnelku/users.json` |
 | Setup VPS: `sslh gagal jalan` | Port 443 dipakai program lain | `ss -ltnp \| grep ':443 '`, hentikan program itu, lalu jalankan Setup VPS lagi |
 | Pengguna tidak tersambung setelah pindah VPS, admin bisa | Kode akses pengguna berisi IP VPS lama | **Pengguna → Perpanjang**, kirim kode akses baru |
-| SSH tersambung tapi langsung putus di jaringan tertentu | Domain di-proxy Cloudflare (awan oranye) | Ubah ke **DNS only** |
+| `Tidak bisa menyambung ke … lewat Cloudflare (WebSocket /tunnelku-ws): server menjawab 404` | Awan oranye sudah menyala tapi VPS belum disetup untuk Cloudflare | Matikan awan oranye, jalankan **Setup VPS otomatis**, lalu nyalakan lagi |
+| `… lewat Cloudflare …: server menjawab 52x` | Cloudflare tidak bisa jabat tangan dengan VPS | Cek mode SSL/TLS (lihat bagian Lewat Cloudflare), `systemctl status nginx tunnelku-ws`, dan `journalctl -u tunnelku-ws -n 50` |
 | Setup VPS: `sudo: a password is required` | User SSH bukan root dan sudo butuh password | Pakai user `root`, atau tambahkan `NOPASSWD` untuk user itu di `/etc/sudoers.d/` |
 
 Log yang berguna di VPS: `journalctl -u sslh -n 50` dan `journalctl -u microsocks -n 50`. Di laptop, semua kejadian tercatat di tab **Log** TunnelKu.

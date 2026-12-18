@@ -70,11 +70,43 @@ func runElevated(shellCmd, prompt string) (string, error) {
 
 func newCmd(name string, args ...string) *exec.Cmd { return exec.Command(name, args...) }
 
+// Aplikasi yang dibuka dari Finder/Dock mewarisi batas launchd: 256 berkas terbuka.
+// Runtime Go menaikkan batas itu untuk prosesnya sendiri, tapi mengembalikannya ke
+// 256 untuk proses anak - termasuk ssh -L yang memegang satu fd per koneksi SOCKS.
+// Saat browser membuka ratusan koneksi, ssh kehabisan fd ("accept: Too many open
+// files"), berhenti menerima koneksi, dan seluruh tunnel macet.
+//
+// Memanggil Setrlimit sendiri membuat Go berhenti mengembalikan batas lama, jadi
+// ssh dan helper ikut mewarisi batas yang sudah dinaikkan.
+func init() { raiseFileLimit() }
+
+func raiseFileLimit() {
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+		return
+	}
+	want := uint64(10240) // OPEN_MAX: selalu diterima macOS
+	if n, err := syscall.SysctlUint32("kern.maxfilesperproc"); err == nil && uint64(n) > want {
+		want = uint64(n)
+	}
+	if want > lim.Max {
+		want = lim.Max
+	}
+	if lim.Cur > want {
+		want = lim.Cur
+	}
+	lim.Cur = want
+	if syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim) != nil {
+		lim.Cur = 10240
+		_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim)
+	}
+}
+
 func stopProc(p *os.Process) { _ = p.Signal(syscall.SIGTERM) }
 
 // Sisa proses ssh dari sesi sebelumnya (aplikasi di-force quit) memegang port SOCKS.
 func killStray() {
-	_ = exec.Command("pkill", "-f", fmt.Sprintf("ssh -p %d -L %d:127.0.0.1:%d -N", bypassPort, socksPort, remoteSocksPort)).Run()
+	_ = exec.Command("pkill", "-f", fmt.Sprintf("ssh -p [0-9]+ -L %d:127.0.0.1:%d -N", socksPort, remoteSocksPort)).Run()
 }
 
 const privHintMissing = `Izin sistem macOS belum dipasang. Buka Pengaturan → Izin sistem macOS, lalu klik "Pasang (sekali saja)".`

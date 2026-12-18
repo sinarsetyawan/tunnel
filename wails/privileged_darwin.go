@@ -144,19 +144,19 @@ func privInstall(log *Logger) (PrivStatus, error) {
 	if err != nil {
 		return PrivStatus{}, err
 	}
-	if _, err := runElevated(script, "TunnelKu ingin memasang izin sistem sekali saja, supaya nyala/mati tidak minta password lagi."); err != nil {
+	if _, err := runElevated(script, "MBG ingin memasang izin sistem sekali saja, supaya nyala/mati tidak minta password lagi."); err != nil {
 		return PrivStatus{}, err
 	}
 	log.Log("Izin sistem terpasang: helper di %s, aturan sudo di %s.", helperPath, sudoersPath)
 	if !sudoWorks() {
-		return PrivStatus{}, errors.New("Aturan sudo terpasang tapi belum berfungsi. Coba tutup lalu buka lagi TunnelKu.")
+		return PrivStatus{}, errors.New("Aturan sudo terpasang tapi belum berfungsi. Coba tutup lalu buka lagi MBG.")
 	}
 	log.Log("Mulai sekarang nyala/mati tidak minta password lagi.")
 	return privStatus(), nil
 }
 
 func privUninstall(log *Logger) (PrivStatus, error) {
-	if _, err := runElevated(fmt.Sprintf("rm -f '%s' '%s'", sudoersPath, helperPath), "TunnelKu ingin mencopot izin sistem."); err != nil {
+	if _, err := runElevated(fmt.Sprintf("rm -f '%s' '%s'", sudoersPath, helperPath), "MBG ingin mencopot izin sistem."); err != nil {
 		return PrivStatus{}, err
 	}
 	log.Log("Izin sistem dicopot. Nyala/mati akan minta password lagi.")
@@ -219,7 +219,7 @@ func privCleanup(state map[string]any, log *Logger) error {
 	if len(lines) == 0 {
 		lines = []string{"true"}
 	}
-	_, err := runElevated(strings.Join(lines, "\n"), "TunnelKu ingin membersihkan sisa pengaturan jaringan.")
+	_, err := runElevated(strings.Join(lines, "\n"), "MBG ingin membersihkan sisa pengaturan jaringan.")
 	return err
 }
 

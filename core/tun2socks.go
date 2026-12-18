@@ -15,9 +15,7 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -64,7 +62,9 @@ const (
 	socksGoodFor = 25 * time.Second
 	// Jumlah koneksi SOCKS "hangat" yang disiapkan (lihat socksDialer.startPool).
 	// Tiap koneksi hanya satu kanal SSH + satu thread microsocks yang menganggur.
-	socksWarmPool = 4
+	// Satu halaman web membuka belasan koneksi sekaligus; yang tidak kebagian
+	// koneksi hangat menunggu dua RTT tambahan ke VPS.
+	socksWarmPool = 12
 )
 
 // Jaringan lokal/privat yang secara bawaan TIDAK dilewatkan tunnel: printer, NAS,
@@ -103,8 +103,11 @@ type tunSocksStack struct {
 	// artinya tidak ada domain yang dikecualikan dan semuanya lewat VPS.
 	bypassDomains  []string
 	split          *splitRoutes
-	directResolver netip.AddrPort
+	directMu       sync.Mutex
+	directResolver netip.AddrPort // lewat getDirect/setDirect: diganti saat pindah jaringan
 	dnsCache       *dnsCache // nil = tanpa cache
+	dnsConns       dnsConns
+	dnsFlights     dnsFlights
 	active         atomic.Int64
 	opened         atomic.Int64
 	failed         atomic.Int64
@@ -288,8 +291,18 @@ func (t *tunSocksStack) handleUDP(r *udp.ForwarderRequest) {
 	go t.serveDNS(conn, dst)
 }
 
+// Kueri DNS yang dijawab bersamaan per soket. Resolver sistem bisa mengirim banyak
+// kueri dari satu soket; kalau dijawab satu per satu, kueri ke-10 ikut menunggu
+// sembilan perjalanan ke VPS sebelumnya.
+const dnsParallel = 64
+
 func (t *tunSocksStack) serveDNS(conn *gonet.UDPConn, resolver netip.AddrPort) {
-	defer conn.Close()
+	var wg sync.WaitGroup
+	defer func() {
+		wg.Wait()
+		conn.Close()
+	}()
+	sem := make(chan struct{}, dnsParallel)
 	buf := make([]byte, 1500)
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
@@ -299,14 +312,21 @@ func (t *tunSocksStack) serveDNS(conn *gonet.UDPConn, resolver netip.AddrPort) {
 		if err != nil {
 			return
 		}
-		resp, err := t.dnsQuery(buf[:n], resolver)
-		if err != nil {
-			t.warnLimited("dns", "tunsocks: kueri DNS gagal: %v", err)
-			continue
-		}
-		if _, err := conn.WriteTo(resp, addr); err != nil {
-			return
-		}
+		query := append([]byte(nil), buf[:n]...)
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			resp, err := t.dnsQuery(query, resolver)
+			if err != nil {
+				t.warnLimited("dns", "tunsocks: kueri DNS gagal: %v", err)
+				return
+			}
+			conn.WriteTo(resp, addr)
+		}()
 	}
 }
 
@@ -325,11 +345,13 @@ func (t *tunSocksStack) dnsQuery(query []byte, resolver netip.AddrPort) ([]byte,
 	if resp := t.dnsCache.get(query); resp != nil {
 		return resp, nil
 	}
-	resp, err := t.dnsOverTCP(query, resolver)
-	if err == nil {
-		t.dnsCache.put(query, resp)
-	}
-	return resp, err
+	return t.dnsFlights.do(query, func(q []byte) ([]byte, error) {
+		resp, err := t.dnsOverTCP(q, resolver)
+		if err == nil {
+			t.dnsCache.put(q, resp)
+		}
+		return resp, err
+	})
 }
 
 // dnsBypass menangani nama yang dikecualikan pengguna: jawabannya diambil lewat
@@ -343,8 +365,16 @@ func (t *tunSocksStack) dnsQuery(query []byte, resolver netip.AddrPort) ([]byte,
 func (t *tunSocksStack) dnsBypass(query []byte, resolver netip.AddrPort) ([]byte, error) {
 	var resp []byte
 	var err error
-	if t.directResolver.IsValid() {
-		resp, err = dnsOverUDPDirect(query, t.directResolver)
+	if direct := t.getDirect(); direct.IsValid() {
+		resp, err = dnsOverUDPDirect(query, direct)
+		if err != nil {
+			// Resolver jaringan asli tidak menjawab (mis. baru pindah jaringan dan
+			// alamatnya sudah tidak ada). Daripada gagal terus, tanya lewat VPS:
+			// jawabannya mungkin alamat versi publik, tapi koneksinya tetap keluar
+			// lewat jalur asli karena rutenya dipasang di bawah.
+			t.warnLimited("dns-direct", "tunsocks: resolver jaringan asli %s tidak menjawab (%v); nama dikecualikan diresolusi lewat VPS", direct.Addr(), err)
+			resp, err = t.dnsOverTCP(query, resolver)
+		}
 	} else {
 		resp, err = t.dnsOverTCP(query, resolver)
 	}
@@ -358,13 +388,17 @@ func (t *tunSocksStack) dnsBypass(query []byte, resolver netip.AddrPort) ([]byte
 }
 
 // dnsOverUDPDirect menanyakan resolver lokal langsung dari host, tanpa tunnel.
+// Resolver di jaringan lokal biasanya menjawab dalam milidetik; batas pendek supaya
+// cepat jatuh ke VPS kalau resolver itu sudah tidak ada (lihat dnsBypass).
+const dnsDirectTimeout = 3 * time.Second
+
 func dnsOverUDPDirect(query []byte, resolver netip.AddrPort) ([]byte, error) {
-	c, err := net.DialTimeout("udp", resolver.String(), 3*time.Second)
+	c, err := net.DialTimeout("udp", resolver.String(), dnsDirectTimeout)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	if err := c.SetDeadline(time.Now().Add(dnsTimeout)); err != nil {
+	if err := c.SetDeadline(time.Now().Add(dnsDirectTimeout)); err != nil {
 		return nil, err
 	}
 	if _, err := c.Write(query); err != nil {
@@ -378,38 +412,29 @@ func dnsOverUDPDirect(query []byte, resolver netip.AddrPort) ([]byte, error) {
 	return buf[:n], nil
 }
 
-// dnsOverTCP mengirim satu kueri DNS ke resolver lewat SOCKS memakai TCP (RFC 7766:
-// panjang 2 byte di depan pesan), lalu mengembalikan jawabannya tanpa prefix panjang.
+// dnsOverTCP mengirim satu kueri DNS ke resolver lewat SOCKS memakai TCP (RFC 7766),
+// lalu mengembalikan jawabannya tanpa prefix panjang. Koneksi yang masih terbuka
+// dari kueri sebelumnya dipakai lebih dulu (lihat dnsconn.go).
 func (t *tunSocksStack) dnsOverTCP(query []byte, resolver netip.AddrPort) ([]byte, error) {
+	if c := t.dnsConns.get(resolver); c != nil {
+		if resp, err := dnsRoundTrip(c, query, dnsReuseTimeout); err == nil {
+			t.markGood()
+			t.dnsConns.put(resolver, c)
+			return resp, nil
+		}
+		c.Close() // resolver sudah menutupnya: ulang dengan koneksi baru
+	}
 	c, err := t.dialer.DialAddrPort(resolver)
 	if err != nil {
 		return nil, err
 	}
 	t.markGood()
-	defer c.Close()
-	if err := c.SetDeadline(time.Now().Add(dnsTimeout)); err != nil {
+	resp, err := dnsRoundTrip(c, query, dnsTimeout)
+	if err != nil {
+		c.Close()
 		return nil, err
 	}
-
-	msg := make([]byte, 2+len(query))
-	binary.BigEndian.PutUint16(msg, uint16(len(query)))
-	copy(msg[2:], query)
-	if _, err := c.Write(msg); err != nil {
-		return nil, err
-	}
-
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
-		return nil, err
-	}
-	n := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if n == 0 || n > maxDNSResponse {
-		return nil, fmt.Errorf("panjang jawaban DNS tidak masuk akal: %d", n)
-	}
-	resp := make([]byte, n)
-	if _, err := io.ReadFull(c, resp); err != nil {
-		return nil, err
-	}
+	t.dnsConns.put(resolver, c)
 	return resp, nil
 }
 
@@ -600,7 +625,7 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 		"Jaringan lokal tetap lewat jalur asli (%s): %s", origIface, strings.Join(bypassList, ", "))})
 	if others := conflictingVPNs(); len(others) > 0 {
 		emit(Event{Type: "log", Level: "warn", Msg: fmt.Sprintf(
-			"PERINGATAN: VPN lain sedang aktif (%s) dan merebut sebagian trafik dari TunnelKu. "+
+			"PERINGATAN: VPN lain sedang aktif (%s) dan merebut sebagian trafik dari MBG. "+
 				"Matikan VPN itu dulu (mis. Cloudflare WARP / 1.1.1.1), kalau tidak koneksi akan putus-putus.",
 			strings.Join(others, ", "))})
 	}
@@ -624,10 +649,10 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 	if len(bypassDomains) > 0 {
 		ts.bypassDomains = bypassDomains
 		ts.split = split
-		ts.directResolver = pickDirectResolver(origResolvers, split)
+		ts.setDirect(pickDirectResolver(origResolvers, split))
 		via := "lewat VPS (tidak ada resolver jaringan asli yang bisa dipakai)"
-		if ts.directResolver.IsValid() {
-			via = "lewat resolver jaringan asli " + ts.directResolver.Addr().String()
+		if d := ts.getDirect(); d.IsValid() {
+			via = "lewat resolver jaringan asli " + d.Addr().String()
 		}
 		emit(Event{Type: "log", Level: "info", Msg: fmt.Sprintf(
 			"Domain yang tetap lewat jalur asli: %s. Namanya diresolusi %s.",
@@ -690,6 +715,17 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 				origGw, origIface = gw, iface
 				pinRoutes(gw, false)
 				split.setGateway(gw)
+				// Resolver jaringan lama (mis. 172.20.10.1 milik hotspot) tidak ada
+				// di jaringan baru: tanpa ini nama yang dikecualikan timeout terus.
+				if len(ts.bypassDomains) > 0 {
+					nr := pickDirectResolver(resolversAfterMove(iface), split)
+					ts.setDirect(nr)
+					via := "lewat VPS (resolver jaringan baru tidak ditemukan)"
+					if nr.IsValid() {
+						via = "lewat resolver jaringan baru " + nr.Addr().String()
+					}
+					emit(Event{Type: "log", Level: "info", Msg: "Domain yang dikecualikan sekarang diresolusi " + via + "."})
+				}
 			}
 
 			// Jalur yang sedang dipakai tidak perlu diuji sama sekali: koneksi
@@ -738,6 +774,18 @@ func RunTunSocks(ctx context.Context, cfg Config, emit Emitter) error {
 // Resolver di LAN sudah dijamin lewat jalur asli oleh rute bypass. Resolver publik
 // perlu rute host sendiri - kalau pemasangannya gagal, resolver itu dilewati:
 // menanyainya lewat tunnel akan membuat paketnya masuk kembali ke tunnel ini.
+func (t *tunSocksStack) getDirect() netip.AddrPort {
+	t.directMu.Lock()
+	defer t.directMu.Unlock()
+	return t.directResolver
+}
+
+func (t *tunSocksStack) setDirect(r netip.AddrPort) {
+	t.directMu.Lock()
+	t.directResolver = r
+	t.directMu.Unlock()
+}
+
 func pickDirectResolver(resolvers []netip.Addr, split *splitRoutes) netip.AddrPort {
 	for _, r := range resolvers {
 		if isLocalDest(r) {

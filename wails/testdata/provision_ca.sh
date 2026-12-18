@@ -61,18 +61,37 @@ for t in nat mangle; do
   done || true
 done
 
+# Percobaan SSH-di-dalam-TLS (stunnel + sslh ALPN): firewall kantor membuang ALPN,
+# jadi tidak dipakai. sslh kembali ke opsi baris perintah di bagian 2.
+if [ -e /etc/systemd/system/tunnelku-stunnel.service ]; then
+  log "Membersihkan stunnel lama (SSH-di-dalam-TLS tidak dipakai)"
+  systemctl disable --now tunnelku-stunnel >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/tunnelku-stunnel.service
+  systemctl daemon-reload
+fi
+rm -f /etc/tunnelku/stunnel.conf /etc/tunnelku/stunnel.pem
+if grep -q 'alpn_protocols: \[ "tunnelku" \]' /etc/sslh.cfg 2>/dev/null; then rm -f /etc/sslh.cfg; fi
+if installed stunnel4 && ! ls /etc/stunnel/*.conf >/dev/null 2>&1; then purge_installed stunnel4; fi
+
+# Nama VPS (domain) untuk jalur lewat Cloudflare; kosong = VPS diisi dengan IP.
+TUNNEL_HOST='vpn.example.com'
+WS_ON=0
+if [ -n "$TUNNEL_HOST" ]; then WS_ON=1; fi
+WS_SITE_NAME=00-tunnelku-ws.conf
+
 if ls /etc/nginx/sites-available/tunnelku-* >/dev/null 2>&1 || ls /etc/nginx/sites-enabled/tunnelku-* >/dev/null 2>&1; then
   log "Menghapus situs Nginx lama milik TunnelKu"
   rm -f /etc/nginx/sites-enabled/tunnelku-* /etc/nginx/sites-available/tunnelku-*
 fi
-# Nginx dipertahankan hanya kalau masih ada situs lain (selain "default").
+# Nginx dipertahankan kalau masih ada situs lain (selain "default"), atau dipakai
+# jalur lewat Cloudflare (WebSocket, lihat bagian 2).
 KEEP_NGINX=0
 if installed nginx-common; then
   if ls /etc/nginx/sites-enabled/ 2>/dev/null | grep -qv '^default$' || ls /etc/nginx/conf.d/*.conf >/dev/null 2>&1; then
     KEEP_NGINX=1
   fi
 fi
-if installed nginx-common && [ "$KEEP_NGINX" = 0 ]; then
+if installed nginx-common && [ "$KEEP_NGINX" = 0 ] && [ "$WS_ON" = 0 ]; then
   log "Mencopot Nginx dan certbot (tidak dipakai lagi)"
   systemctl disable --now nginx >/dev/null 2>&1 || true
   purge_installed python3-certbot-nginx certbot nginx nginx-core nginx-full nginx-light nginx-extras nginx-common
@@ -86,12 +105,24 @@ elif [ "$KEEP_NGINX" = 1 ]; then
   systemctl reload nginx
 fi
 
-# ---------- 2. Pasang yang dipakai VPN: sslh + microsocks ----------
-if ! command -v sslh >/dev/null || ! command -v microsocks >/dev/null; then
-  log "Memasang sslh dan microsocks (sekali saja)..."
+# ---------- 2. Pasang yang dipakai VPN: sslh + microsocks (+ websockify, Nginx) ----------
+PKGS="sslh microsocks"
+NGINX_FRESH=0
+if [ "$WS_ON" = 1 ]; then
+  PKGS="$PKGS websockify"
+  if ! installed nginx-common; then PKGS="$PKGS nginx"; NGINX_FRESH=1; fi
+fi
+MISSING=""
+for p in $PKGS; do installed "$p" || MISSING="$MISSING $p"; done
+if [ -n "$MISSING" ]; then
+  log "Memasang$MISSING (sekali saja)..."
   echo "sslh sslh/inetd_or_standalone select standalone" | debconf-set-selections
   apt-get update -y -q
-  apt-get install -y -q sslh microsocks
+  apt-get install -y -q $MISSING
+fi
+if [ "$NGINX_FRESH" = 1 ]; then
+  # Situs bawaan Nginx membuka port 80 ke internet: tidak dipakai TunnelKu.
+  rm -f /etc/nginx/sites-enabled/default
 fi
 
 log "Mengatur microsocks (SOCKS5, hanya 127.0.0.1:1080)"
@@ -113,13 +144,110 @@ systemctl daemon-reload
 systemctl enable microsocks >/dev/null 2>&1 || true
 systemctl restart microsocks
 
+# BBR: semua trafik pengguna lewat SATU koneksi TCP (SSH). Di jaringan yang sering
+# kehilangan paket, cubic memangkas kecepatan setiap ada paket hilang sehingga jalur
+# terasa macet; BBR tetap mengirim sesuai kapasitas jalur. fq = pacing untuk BBR.
+if modprobe tcp_bbr 2>/dev/null && grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
+  log "Mengaktifkan TCP BBR (lebih tahan jaringan yang sering kehilangan paket)"
+  echo tcp_bbr > /etc/modules-load.d/tunnelku-bbr.conf
+  cat > /etc/sysctl.d/99-tunnelku-bbr.conf <<'SYSCTL'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+SYSCTL
+  sysctl -q -p /etc/sysctl.d/99-tunnelku-bbr.conf || log "Peringatan: BBR gagal diaktifkan, tetap memakai $(cat /proc/sys/net/ipv4/tcp_congestion_control)"
+else
+  log "Kernel tidak menyediakan TCP BBR, tetap memakai $(cat /proc/sys/net/ipv4/tcp_congestion_control)"
+fi
+
 # Port sshd yang sebenarnya (bukan selalu 22)
 SSHD_PORT=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}' || true)
 case "$SSHD_PORT" in ''|443) SSHD_PORT=22 ;; esac
 
+# Jalur lewat Cloudflare (awan oranye): Cloudflare hanya meneruskan HTTP/HTTPS, jadi
+# SSH dibungkus WebSocket. Cloudflare -> sslh:443 -> Nginx 127.0.0.1:8443
+# (server_name = nama VPS, path /tunnelku-ws) -> websockify -> sshd.
+WS_PORT=18022
+if [ "$WS_ON" = 1 ]; then
+  log "Mengatur jalur lewat Cloudflare: wss://$TUNNEL_HOST/tunnelku-ws -> SSH (port $SSHD_PORT)"
+  cat > /etc/systemd/system/tunnelku-ws.service <<UNIT
+[Unit]
+Description=websockify: SSH di dalam WebSocket untuk TunnelKu (jalur lewat Cloudflare)
+After=network.target
+
+[Service]
+ExecStart=$(command -v websockify) 127.0.0.1:$WS_PORT 127.0.0.1:$SSHD_PORT
+Restart=always
+RestartSec=2
+DynamicUser=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable tunnelku-ws >/dev/null 2>&1 || true
+  systemctl restart tunnelku-ws
+
+  # Pakai sertifikat situs lain yang sudah mencakup nama ini (mis. Cloudflare Origin
+  # Certificate *.domain), supaya mode SSL "Full (strict)" di Cloudflare tetap jalan.
+  WS_CERT=""; WS_KEY=""
+  while read -r crt key; do
+    if [ -r "$crt" ] && [ -r "$key" ] && openssl x509 -in "$crt" -noout -checkhost "$TUNNEL_HOST" 2>/dev/null | grep -q "does match"; then
+      WS_CERT=$crt; WS_KEY=$key; break
+    fi
+  done < <(for f in /etc/nginx/sites-enabled/*; do
+             [ "$(basename "$f")" = "$WS_SITE_NAME" ] && continue
+             awk '$1=="ssl_certificate"{gsub(";","",$2); c=$2}
+                  $1=="ssl_certificate_key"{gsub(";","",$2); if (c!="") print c, $2; c=""}' "$f" 2>/dev/null
+           done)
+  if [ -n "$WS_CERT" ]; then
+    log "Sertifikat untuk $TUNNEL_HOST: $WS_CERT"
+  else
+    install -d -o root -g root -m 755 /etc/tunnelku
+    WS_CERT=/etc/tunnelku/ws.crt; WS_KEY=/etc/tunnelku/ws.key
+    if ! openssl x509 -in "$WS_CERT" -noout -checkhost "$TUNNEL_HOST" 2>/dev/null | grep -q "does match"; then
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+        -subj "/CN=$TUNNEL_HOST" -addext "subjectAltName=DNS:$TUNNEL_HOST" \
+        -keyout "$WS_KEY" -out "$WS_CERT" 2>/dev/null
+      chmod 600 "$WS_KEY"
+    fi
+    log "Peringatan: belum ada sertifikat untuk $TUNNEL_HOST, memakai self-signed. Di Cloudflare set SSL/TLS ke Full (bukan Full strict), atau pasang Origin Certificate lalu jalankan Setup VPS lagi."
+  fi
+
+  cat > "/etc/nginx/sites-available/$WS_SITE_NAME" <<NGINX
+# Dikelola TunnelKu (Setup VPS): SSH di dalam WebSocket untuk jalur lewat Cloudflare.
+server {
+    listen 127.0.0.1:8443 ssl;
+    server_name $TUNNEL_HOST;
+    ssl_certificate     $WS_CERT;
+    ssl_certificate_key $WS_KEY;
+
+    location = /tunnelku-ws {
+        proxy_pass http://127.0.0.1:$WS_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 1d;
+        proxy_send_timeout 1d;
+        proxy_buffering off;
+    }
+    location / { return 404; }
+}
+NGINX
+  ln -sf "/etc/nginx/sites-available/$WS_SITE_NAME" "/etc/nginx/sites-enabled/$WS_SITE_NAME"
+  if nginx -t 2>/dev/null; then
+    systemctl enable nginx >/dev/null 2>&1 || true
+    systemctl reload-or-restart nginx
+  else
+    # Jangan sampai situs lain ikut mati: buang situs TunnelKu, Nginx tetap seperti semula.
+    rm -f "/etc/nginx/sites-enabled/$WS_SITE_NAME" "/etc/nginx/sites-available/$WS_SITE_NAME"
+    log "Peringatan: Nginx menolak situs $TUNNEL_HOST (cek: nginx -t). Jalur lewat Cloudflare belum aktif."
+    WS_ON=0
+  fi
+fi
+
 log "Mengatur sslh: TCP 443 -> SSH (port $SSHD_PORT)"
 SSLH_OPTS="--listen 0.0.0.0:443 --listen [::]:443 --ssh 127.0.0.1:$SSHD_PORT"
-if [ "$KEEP_NGINX" = 1 ]; then SSLH_OPTS="$SSLH_OPTS --tls 127.0.0.1:8443"; fi
+if [ "$KEEP_NGINX" = 1 ] || [ -e "/etc/nginx/sites-enabled/$WS_SITE_NAME" ]; then SSLH_OPTS="$SSLH_OPTS --tls 127.0.0.1:8443"; fi
 cat > /etc/default/sslh <<SSLH
 RUN=yes
 DAEMON=/usr/sbin/sslh
@@ -199,5 +327,9 @@ fi
 sleep 1
 systemctl is-active --quiet microsocks || { log "microsocks gagal jalan. Cek: journalctl -u microsocks"; exit 1; }
 systemctl is-active --quiet sslh || { log "sslh gagal jalan. Cek: journalctl -u sslh"; exit 1; }
+if [ "$WS_ON" = 1 ]; then
+  systemctl is-active --quiet tunnelku-ws || { log "websockify gagal jalan. Cek: journalctl -u tunnelku-ws"; exit 1; }
+  log "Jalur lewat Cloudflare siap: wss://$TUNNEL_HOST/tunnelku-ws. Boleh nyalakan proxy Cloudflare (awan oranye) untuk $TUNNEL_HOST."
+fi
 log "Selesai. VPS hanya menjalankan sslh (443) dan microsocks (127.0.0.1:1080)."
 echo "TUNNELKU_VPN_OK"

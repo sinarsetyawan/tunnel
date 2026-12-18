@@ -20,11 +20,21 @@ var provisionTmpl string
 
 var rePub = regexp.MustCompile(`^ssh-ed25519 [A-Za-z0-9+/]+={0,2}$`)
 
-func buildProvisionScript(caPub string) (string, error) {
+// host: nama VPS dari Pengaturan. Kalau berupa domain, skrip juga menyiapkan jalur
+// lewat Cloudflare (wsssh.go) untuk nama itu; IP = tanpa jalur Cloudflare.
+func buildProvisionScript(caPub, host string) (string, error) {
 	if caPub != "" && !rePub.MatchString(caPub) {
 		return "", errors.New("Public key CA tidak valid.")
 	}
-	return strings.Replace(provisionTmpl, "{{CA_PUB}}", caPub, 1), nil
+	host = strings.ToLower(strings.TrimSpace(host))
+	if reIPv4.MatchString(host) {
+		host = ""
+	}
+	if host != "" && !validDomain(host) {
+		return "", fmt.Errorf("Alamat VPS %q bukan domain atau IPv4 yang valid.", host)
+	}
+	s := strings.Replace(provisionTmpl, "{{CA_PUB}}", caPub, 1)
+	return strings.Replace(s, "{{TUNNEL_HOST}}", host, 1), nil
 }
 
 type sshResult struct {
@@ -60,6 +70,14 @@ func sshRun(cfg *Config, port int, script string, onLine func(string)) (sshResul
 	if cfg.VPS.SSHUser == "root" {
 		remote = "bash -s"
 	}
+	// Nama VPS di-proxy Cloudflare: SSH mentah tidak diteruskan, lewat WebSocket (wsssh.go).
+	var extra []string
+	if lp, stop, ok, err := openCloudflareRelay(cfg.VPS.Host, resolveIPv4(cfg.VPS.Host)); err != nil {
+		return sshResult{}, err
+	} else if ok {
+		defer stop()
+		port, extra = lp, sshRelayArgs(cfg.VPS.Host)
+	}
 	args := []string{
 		"-p", fmt.Sprint(port),
 		"-o", "BatchMode=yes",
@@ -67,6 +85,7 @@ func sshRun(cfg *Config, port int, script string, onLine func(string)) (sshResul
 		"-o", "ConnectTimeout=15",
 		"-o", "ServerAliveInterval=15",
 	}
+	args = append(args, extra...)
 	if cfg.VPS.SSHKey != "" {
 		args = append(args, "-i", expandHome(cfg.VPS.SSHKey), "-o", "IdentitiesOnly=yes")
 	}
@@ -91,7 +110,7 @@ func sshRunAnyPort(cfg *Config, script string, onLine func(string), log *Logger)
 	if err != nil {
 		return r, err
 	}
-	if r.code == 255 && primary != bypassPort {
+	if r.code == 255 && primary != bypassPort && !behindCloudflare(resolveIPv4(cfg.VPS.Host)) {
 		if log != nil {
 			log.Log("Port %d gagal, coba lewat port %d (sslh)…", primary, bypassPort)
 		}
@@ -106,7 +125,7 @@ func sshRunAnyPort(cfg *Config, script string, onLine func(string), log *Logger)
 }
 
 func provision(cfg *Config, log *Logger, caPub string) error {
-	script, err := buildProvisionScript(caPub)
+	script, err := buildProvisionScript(caPub, cfg.VPS.Host)
 	if err != nil {
 		return err
 	}

@@ -209,6 +209,25 @@ func (s *splitRoutes) teardown() {
 	s.ips = map[netip.Addr]bool{}
 }
 
+// parseDHCPResolvers membaca daftar DNS dari keluaran `ipconfig getpacket <iface>`
+// macOS, baris: "domain_name_server (ip_mult): {10.175.4.4, 10.175.4.5}".
+func parseDHCPResolvers(out string) []netip.Addr {
+	var res []netip.Addr
+	for _, line := range strings.Split(out, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok || !strings.HasPrefix(k, "domain_name_server") {
+			continue
+		}
+		v = strings.Trim(strings.TrimSpace(v), "{}")
+		for _, f := range strings.Split(v, ",") {
+			if a, err := netip.ParseAddr(strings.TrimSpace(f)); err == nil && a.Is4() && !a.IsLoopback() {
+				res = append(res, a)
+			}
+		}
+	}
+	return res
+}
+
 func parseScutilResolvers(out string) []netip.Addr {
 	var res []netip.Addr
 	seen := map[netip.Addr]bool{}

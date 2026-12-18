@@ -177,7 +177,7 @@ func b64url(v any) string {
 func unb64url(code, prefix, what string, v any) error {
 	s := strings.Join(strings.Fields(code), "")
 	if !strings.HasPrefix(s, prefix) {
-		return fmt.Errorf("Ini bukan %s TunnelKu (harus diawali %s).", what, prefix)
+		return fmt.Errorf("Ini bukan %s MBG (harus diawali %s).", what, prefix)
 	}
 	raw := strings.TrimRight(s[len(prefix):], "=")
 	b, err := base64.RawURLEncoding.DecodeString(raw)

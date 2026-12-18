@@ -4,3 +4,4 @@ bin/
 core/tunnelku-core
 # daftar email admin: lokal, tidak ikut repo publik (contoh: config/admins.example.json)
 config/admins.json
+.idea

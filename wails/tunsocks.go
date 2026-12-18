@@ -30,7 +30,9 @@ const tunIP = "10.9.0.2"
 // core/tun2socks.go (dijaga tes).
 var privateCIDRs = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"}
 
-var reconnectDelays = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+// Percobaan pertama langsung: putus paling sering karena koneksi di-reset jaringan,
+// dan VPS-nya sendiri masih siap menerima. Jeda baru dipakai kalau itu gagal.
+var reconnectDelays = []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
 const (
 	stallTicks        = 2                // uji kesehatan gagal berturut-turut sebelum ssh dibunuh
@@ -190,10 +192,23 @@ func (t *TunSocks) startSSH() error {
 	if tg.Host == "" {
 		return errors.New("Alamat VPS belum ada.")
 	}
-	args := sshHostArgs(tg.Host, ips)
-	args = append(args,
-		"-p", fmt.Sprint(bypassPort),
+	// Nama VPS di-proxy Cloudflare: SSH lewat WebSocket (wsssh.go), ssh ke relay lokal.
+	port, hostArgs, mode := bypassPort, sshHostArgs(tg.Host, ips), "SSH langsung"
+	stopRelay := func() {}
+	if lp, stop, ok, err := openCloudflareRelay(tg.Host, ips); err != nil {
+		return err
+	} else if ok {
+		port, hostArgs, mode, stopRelay = lp, sshRelayArgs(tg.Host), "lewat Cloudflare", stop
+	}
+
+	// Urutan awal "-p .. -L .. -N" jangan diubah: killStray mencari ssh sisa sesi
+	// lama dengan pola baris perintah ini.
+	args := []string{
+		"-p", fmt.Sprint(port),
 		"-L", fmt.Sprintf("%d:127.0.0.1:%d", socksPort, remoteSocksPort), "-N",
+	}
+	args = append(args, hostArgs...)
+	args = append(args,
 		"-o", "BatchMode=yes",
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "StrictHostKeyChecking=accept-new",
@@ -217,6 +232,7 @@ func (t *TunSocks) startSSH() error {
 	cmd := newCmd("ssh", args...)
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
+		stopRelay()
 		return fmt.Errorf("Tidak bisa menjalankan ssh: %v", err)
 	}
 	go readLines(stderr, func(s string) { t.log.Log("%s", s) })
@@ -225,7 +241,11 @@ func (t *TunSocks) startSSH() error {
 	t.mu.Unlock()
 
 	exited := make(chan int, 1)
-	go func() { exited <- exitCode(cmd.Wait()) }()
+	go func() {
+		code := exitCode(cmd.Wait())
+		stopRelay()
+		exited <- code
+	}()
 
 	// Tunggu SOCKS benar-benar melayani, bukan sekadar proses ssh hidup.
 	for i := 0; i < 30; i++ {
@@ -236,7 +256,7 @@ func (t *TunSocks) startSSH() error {
 		case <-time.After(500 * time.Millisecond):
 		}
 		if socksHealthy(5 * time.Second) {
-			t.log.Log("SOCKS lewat SSH siap di 127.0.0.1:%d (via %s@%s:%d, %s).", socksPort, tg.User, tg.Host, bypassPort, tg.Via)
+			t.log.Log("SOCKS lewat SSH siap di 127.0.0.1:%d (via %s@%s:%d, %s, %s).", socksPort, tg.User, tg.Host, bypassPort, tg.Via, mode)
 			go func() {
 				code := <-exited
 				t.clearSSH(cmd)
@@ -351,9 +371,6 @@ func (t *TunSocks) startCore(cfg *Config) error {
 		t.mu.Lock()
 		t.hostIPs = excludeIPs // sambung ulang ssh berikutnya memakai IP ini
 		t.mu.Unlock()
-	}
-	if len(excludeIPs) == 0 {
-		return fmt.Errorf("Tidak bisa menemukan alamat IP dari %s.", host)
 	}
 	if len(excludeIPs) == 0 {
 		return fmt.Errorf("Tidak bisa menemukan alamat IP dari %s.", host)

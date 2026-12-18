@@ -17,11 +17,11 @@ import (
 // Nama yang diminta saat membuat TUN; macOS memberi nomor sendiri (utunN).
 const tunName = "utun"
 
-// defaultRoute membaca gateway & interface default route saat ini, sebelum diubah -
-// supaya trafik ke VPS sendiri bisa dikecualikan dari tunnel (hindari loop).
 // conflictingVPNs: belum diperiksa di macOS (lihat versi Windows).
 func conflictingVPNs() []string { return nil }
 
+// defaultRoute membaca gateway & interface default route saat ini, sebelum diubah -
+// supaya trafik ke VPS sendiri bisa dikecualikan dari tunnel (hindari loop).
 func defaultRoute() (gateway, iface string, err error) {
 	out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
 	if err != nil {
@@ -124,6 +124,17 @@ func physicalDefaultRoutes(excludeIface string) [][2]string {
 //
 // Dipakai untuk menjawab domain yang dikecualikan: nama internal kantor umumnya
 // hanya dikenal oleh resolver jaringan itu sendiri, bukan oleh resolver publik.
+// resolversAfterMove: resolver jaringan yang baru dimasuki saat tunnel menyala.
+// scutil --dns tidak bisa dipakai lagi (DNS sistem sudah ditimpa tunnel), jadi
+// dibaca dari paket DHCP interface itu - isinya tidak ikut ditimpa.
+func resolversAfterMove(iface string) []netip.Addr {
+	out, err := exec.Command("ipconfig", "getpacket", iface).Output()
+	if err != nil {
+		return nil
+	}
+	return parseDHCPResolvers(string(out))
+}
+
 func systemResolvers() []netip.Addr {
 	out, err := exec.Command("scutil", "--dns").CombinedOutput()
 	if err != nil {
