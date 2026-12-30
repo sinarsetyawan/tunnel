@@ -76,7 +76,7 @@ Urutannya penting:
 
 Catatan:
 
-- Setup VPS berikutnya juga lewat WebSocket. Kalau jalur ini rusak, matikan dulu awan oranye, lalu jalankan Setup VPS lagi.
+- Setup VPS berikutnya juga lewat WebSocket. `tunnelku-ws` dan `sslh` hanya di-restart kalau konfigurasinya berubah atau layanannya mati. Kalau setup sendiri sedang lewat jalur itu, restart ditunda sampai setup selesai, lalu koneksi yang sedang berjalan terputus sebentar. Kalau jalur ini rusak, matikan dulu awan oranye, lalu jalankan Setup VPS lagi.
 - Koneksi ke IP Cloudflare yang dipakai nama VPS tidak lewat tunnel (rute pengecualian), termasuk situs lain yang kebetulan memakai IP Cloudflare yang sama.
 - Cek dari VPS: `systemctl is-active tunnelku-ws` dan `curl -sk -o /dev/null -w '%{http_code}\n' --resolve NAMA_VPS:8443:127.0.0.1 https://NAMA_VPS:8443/tunnelku-ws` (jawaban dari websockify, bukan `404` atau `502`. `404` berarti situs Nginx untuk nama itu belum ada, `502` berarti websockify mati).
 
@@ -105,6 +105,8 @@ Kalau Setup VPS dijalankan dari laptop admin, VPS juga disiapkan untuk akses per
 - `/etc/tunnelku/revoked.krl`: daftar sertifikat yang dicabut.
 - Blok `Match User tunnelku` di **akhir** `/etc/ssh/sshd_config`, diapit `# BEGIN tunnelku` dan `# END tunnelku`. Blok ini membuat user `tunnelku` hanya bisa login dengan sertifikat dari CA admin dan hanya boleh membuka jalur ke `127.0.0.1:1080`. Login root dan user lain tidak berubah.
 
+- `/etc/tunnelku/host.banner`: domain VPS terbaru, dikirim sshd ke aplikasi pengguna (lihat Mengganti domain VPS).
+
 Sebelum diubah, `sshd_config` disalin ke `sshd_config.tunnelku-backup`. Kalau `sshd -t` menolak konfigurasi baru, berkas lama dikembalikan dan setup berhenti. sshd di-*reload* (bukan restart), jadi sesi SSH yang sedang berjalan tidak terputus.
 
 Cek dari VPS:
@@ -115,6 +117,17 @@ journalctl -t sshd -t sshd-session --since today | grep "for tunnelku"   # login
 ```
 
 **Cadangkan `~/.tunnelku/ca/` di laptop admin.** Kalau kunci CA hilang, admin bisa membuat CA baru dengan menjalankan Setup VPS lagi, tapi semua pengguna perlu kode akses baru.
+
+### Mengganti domain VPS
+
+Pengguna ikut pindah ke domain baru tanpa kode akses baru, asalkan domain lama masih hidup selama masa pindah:
+
+1. Buat A record domain baru ke IP VPS dengan **DNS only (awan abu-abu)**. **Jangan hapus domain lama.**
+2. Laptop admin: ganti alamat VPS di **Pengaturan**, **Simpan**, lalu jalankan **Setup VPS otomatis**. Mengganti alamat di Pengaturan saja tidak cukup. Setelah selesai, awan oranye boleh dinyalakan.
+3. Pengguna menyalakan VPN seperti biasa lewat domain lama. Aplikasi menerima domain baru, menyimpannya, dan memakainya mulai sambungan berikutnya. Kalau domain baru gagal, aplikasi kembali mencoba domain lama.
+4. Hapus domain lama setelah semua pengguna pindah.
+
+Pengguna dengan aplikasi versi lama, atau yang belum sempat tersambung sebelum domain lama dihapus, perlu kode akses baru: **Pengguna → Perpanjang**. Kalau VPS diisi IP, tidak ada yang diumumkan.
 
 ### Membersihkan sisa versi lama
 

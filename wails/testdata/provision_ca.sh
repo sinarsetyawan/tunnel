@@ -8,6 +8,28 @@ purge_installed(){
   for p in "$@"; do installed "$p" && have+=("$p"); done
   if [ ${#have[@]} -gt 0 ]; then apt-get purge -y -q "${have[@]}" >/dev/null; fi
 }
+# Tulis stdin ke berkas $1 hanya kalau isinya beda. Sukses (0) = berkas berubah.
+put_file(){
+  local t; t=$(mktemp) || exit 1
+  cat > "$t" || exit 1
+  if cmp -s "$t" "$1"; then rm -f "$t"; return 1; fi
+  cat "$t" > "$1" || exit 1
+  rm -f "$t"
+}
+# Sesi setup ini sendiri bisa lewat sslh/websockify (port 443 atau Cloudflare): sshd
+# melihatnya datang dari localhost. Me-restart layanan itu di tengah jalan memutus
+# setup, jadi restart ditunda sampai skrip selesai. sudo membuang SSH_CONNECTION:
+# kosong = tidak diketahui, anggap lewat jalur itu.
+case "${SSH_CONNECTION:-}" in ''|127.*|::1\ *|::ffff:127.*) VIA_LOCAL=1 ;; *) VIA_LOCAL=0 ;; esac
+RESTART_LATER=""
+# restart_tunnel <layanan> <1 kalau konfigurasinya berubah>
+restart_tunnel(){
+  if ! systemctl is-active --quiet "$1"; then
+    systemctl restart "$1"
+  elif [ "$2" = 1 ]; then
+    if [ "$VIA_LOCAL" = 1 ]; then RESTART_LATER="$RESTART_LATER $1"; else systemctl restart "$1"; fi
+  fi
+}
 ufw_active(){ command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; }
 
 if ! command -v apt-get >/dev/null; then log "VPS harus Ubuntu/Debian."; exit 1; fi
@@ -169,7 +191,8 @@ case "$SSHD_PORT" in ''|443) SSHD_PORT=22 ;; esac
 WS_PORT=18022
 if [ "$WS_ON" = 1 ]; then
   log "Mengatur jalur lewat Cloudflare: wss://$TUNNEL_HOST/tunnelku-ws -> SSH (port $SSHD_PORT)"
-  cat > /etc/systemd/system/tunnelku-ws.service <<UNIT
+  WS_CHANGED=0
+  if put_file /etc/systemd/system/tunnelku-ws.service <<UNIT
 [Unit]
 Description=websockify: SSH di dalam WebSocket untuk TunnelKu (jalur lewat Cloudflare)
 After=network.target
@@ -183,9 +206,10 @@ DynamicUser=true
 [Install]
 WantedBy=multi-user.target
 UNIT
+  then WS_CHANGED=1; fi
   systemctl daemon-reload
   systemctl enable tunnelku-ws >/dev/null 2>&1 || true
-  systemctl restart tunnelku-ws
+  restart_tunnel tunnelku-ws "$WS_CHANGED"
 
   # Pakai sertifikat situs lain yang sudah mencakup nama ini (mis. Cloudflare Origin
   # Certificate *.domain), supaya mode SSL "Full (strict)" di Cloudflare tetap jalan.
@@ -248,13 +272,15 @@ fi
 log "Mengatur sslh: TCP 443 -> SSH (port $SSHD_PORT)"
 SSLH_OPTS="--listen 0.0.0.0:443 --listen [::]:443 --ssh 127.0.0.1:$SSHD_PORT"
 if [ "$KEEP_NGINX" = 1 ] || [ -e "/etc/nginx/sites-enabled/$WS_SITE_NAME" ]; then SSLH_OPTS="$SSLH_OPTS --tls 127.0.0.1:8443"; fi
-cat > /etc/default/sslh <<SSLH
+SSLH_CHANGED=0
+if put_file /etc/default/sslh <<SSLH
 RUN=yes
 DAEMON=/usr/sbin/sslh
 DAEMON_OPTS="$SSLH_OPTS"
 SSLH
+then SSLH_CHANGED=1; fi
 systemctl enable sslh >/dev/null 2>&1 || true
-systemctl restart sslh
+restart_tunnel sslh "$SSLH_CHANGED"
 
 if ufw_active; then
   log "Membuka firewall (ufw) untuk TCP 443"
@@ -284,6 +310,15 @@ if [ -n "$CA_PUB" ]; then
   [ -f /etc/tunnelku/revoked.krl ] || : > /etc/tunnelku/revoked.krl
   chmod 644 /etc/tunnelku/revoked.krl
 
+  # Domain VPS terbaru, dikirim sshd sebagai banner ke aplikasi pengguna supaya mereka
+  # ikut pindah tanpa kode akses baru (wails/hostsync.go). VPS diisi IP (mis. sedang
+  # perbaikan) = pengumuman terakhir dibiarkan.
+  if [ -n "$TUNNEL_HOST" ]; then
+    printf 'TUNNELKU-HOST: %s\n' "$TUNNEL_HOST" > /etc/tunnelku/host.banner
+    chmod 644 /etc/tunnelku/host.banner
+    log "Domain untuk aplikasi pengguna: $TUNNEL_HOST (dipakai otomatis setelah mereka tersambung sekali)"
+  fi
+
   # Blok Match ditaruh di AKHIR sshd_config (bukan sshd_config.d, yang di-Include di
   # awal: blok Match di sana bisa ikut membatasi pengaturan sesudahnya). Selalu dicek
   # dengan "sshd -t" dulu; kalau gagal, berkas lama dikembalikan.
@@ -294,6 +329,7 @@ if [ -n "$CA_PUB" ]; then
 # BEGIN tunnelku
 # Dikelola TunnelKu (Setup VPS). Pengguna VPN: hanya sertifikat, hanya jalur ke microsocks.
 Match User $ACCESS_USER
+    Banner /etc/tunnelku/host.banner
     AuthenticationMethods publickey
     PubkeyAuthentication yes
     PasswordAuthentication no
@@ -330,6 +366,11 @@ systemctl is-active --quiet sslh || { log "sslh gagal jalan. Cek: journalctl -u 
 if [ "$WS_ON" = 1 ]; then
   systemctl is-active --quiet tunnelku-ws || { log "websockify gagal jalan. Cek: journalctl -u tunnelku-ws"; exit 1; }
   log "Jalur lewat Cloudflare siap: wss://$TUNNEL_HOST/tunnelku-ws. Boleh nyalakan proxy Cloudflare (awan oranye) untuk $TUNNEL_HOST."
+fi
+if [ -n "$RESTART_LATER" ]; then
+  # Unit terpisah dari sesi SSH ini, jadi tetap jalan setelah sesinya tertutup.
+  log "Konfigurasi$RESTART_LATER berubah: di-restart 3 detik lagi, koneksi yang sedang berjalan terputus sebentar."
+  systemd-run --quiet --collect /bin/sh -c "sleep 3; systemctl restart$RESTART_LATER"
 fi
 log "Selesai. VPS hanya menjalankan sslh (443) dan microsocks (127.0.0.1:1080)."
 echo "TUNNELKU_VPN_OK"

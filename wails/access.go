@@ -350,6 +350,8 @@ type accessInfo struct {
 	Host string `json:"host"`
 	Port int    `json:"port"`
 	User string `json:"user"`
+	// Alamat sebelumnya, cadangan sampai Host yang diumumkan VPS terbukti bisa dipakai (hostsync.go).
+	PrevHost string `json:"prevHost,omitempty"`
 }
 
 func readInfo(email string) *accessInfo {
@@ -442,7 +444,7 @@ func installAccess(code, accountEmail string) (map[string]any, error) {
 	if err := os.WriteFile(certPath(accountEmail), []byte(cert+" "+normEmail(b.Email)+"\n"), 0o644); err != nil {
 		return nil, err
 	}
-	ib, _ := json.Marshal(accessInfo{b.Host, int(port), b.User})
+	ib, _ := json.Marshal(accessInfo{Host: b.Host, Port: int(port), User: b.User})
 	if err := os.WriteFile(infoPath(accountEmail), ib, 0o600); err != nil {
 		return nil, err
 	}
@@ -505,7 +507,7 @@ func tunnelTarget(cfg *Config, st AccountStatus) (Target, error) {
 	email, cert := st.Email, st.Cert
 	if cert != nil && !cert.Expired && exists(keyPath(email)) {
 		i := readInfo(email)
-		host, user := cfg.VPS.Host, AccessUser
+		host, user, prev := cfg.VPS.Host, AccessUser, ""
 		if i != nil {
 			if i.Host != "" {
 				host = i.Host
@@ -513,9 +515,12 @@ func tunnelTarget(cfg *Config, st AccountStatus) (Target, error) {
 			if i.User != "" {
 				user = i.User
 			}
+			if validHost(i.PrevHost) && i.PrevHost != host {
+				prev = i.PrevHost
+			}
 		}
 		if host != "" {
-			return Target{Host: host, User: user, Key: keyPath(email), Cert: certPath(email), Via: "sertifikat"}, nil
+			return Target{Host: host, User: user, Key: keyPath(email), Cert: certPath(email), Via: "sertifikat", Email: email, PrevHost: prev}, nil
 		}
 	}
 	if st.Admin && cfg.VPS.Host != "" {

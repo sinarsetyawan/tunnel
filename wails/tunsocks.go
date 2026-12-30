@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,6 +47,9 @@ type Target struct {
 	Key  string `json:"key"`
 	Cert string `json:"cert"`
 	Via  string `json:"via"` // "sertifikat" | "root"
+
+	Email    string `json:"-"` // pemilik sertifikat; kosong = akses root
+	PrevHost string `json:"-"` // dicoba kalau Host gagal (lihat hostsync.go)
 }
 
 type TunSocks struct {
@@ -133,7 +137,17 @@ func (t *TunSocks) Start(cfg *Config, log *Logger, target Target) error {
 	t.mu.Lock()
 	t.hostIPs = resolveIPv4(target.Host)
 	t.mu.Unlock()
-	if err := t.startSSH(); err != nil {
+	err := t.startSSH()
+	if err != nil && target.PrevHost != "" && t.Wanted() {
+		log.Log("Alamat VPS baru %s belum bisa dipakai: %v. Mencoba alamat sebelumnya, %s…", target.Host, err, target.PrevHost)
+		target.Host, target.PrevHost = target.PrevHost, ""
+		ips := resolveIPv4(target.Host)
+		t.mu.Lock()
+		t.target, t.hostIPs = target, ips
+		t.mu.Unlock()
+		err = t.startSSH()
+	}
+	if err != nil {
 		return fail(err)
 	}
 	if err := t.startCore(cfg); err != nil {
@@ -235,7 +249,14 @@ func (t *TunSocks) startSSH() error {
 		stopRelay()
 		return fmt.Errorf("Tidak bisa menjalankan ssh: %v", err)
 	}
-	go readLines(stderr, func(s string) { t.log.Log("%s", s) })
+	var announced atomic.Value // domain dari banner sshd
+	go readLines(stderr, func(s string) {
+		if h, ok := parseHostBanner(s); ok {
+			announced.Store(h)
+			return
+		}
+		t.log.Log("%s", s)
+	})
 	t.mu.Lock()
 	t.ssh = cmd
 	t.mu.Unlock()
@@ -257,6 +278,8 @@ func (t *TunSocks) startSSH() error {
 		}
 		if socksHealthy(5 * time.Second) {
 			t.log.Log("SOCKS lewat SSH siap di 127.0.0.1:%d (via %s@%s:%d, %s, %s).", socksPort, tg.User, tg.Host, bypassPort, tg.Via, mode)
+			h, _ := announced.Load().(string)
+			syncHost(tg, h, t.log)
 			go func() {
 				code := <-exited
 				t.clearSSH(cmd)
